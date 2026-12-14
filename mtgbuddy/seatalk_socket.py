@@ -99,6 +99,9 @@ def serve(workflow):
 
     def process():
         try:
+            if getattr(workflow, "private_intent", False):
+                workflow.run_workers(stop, wake)
+                return
             while not stop.is_set():
                 wake.wait(1)
                 wake.clear()

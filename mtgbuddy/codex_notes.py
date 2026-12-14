@@ -141,7 +141,17 @@ class CodexNotes:
             lambda: self._invoke(prompt, output, stage),
         )
 
-    def _invoke(self, prompt, schema, stage):
+    def classify_private(self, data, *, event_key, timeout):
+        from .private_intent import PROMPT, SCHEMA
+
+        prompt = PROMPT + "\n" + encode(data)
+        digest = hashlib.sha256(encode([MODEL, event_key, prompt, SCHEMA]).encode()).hexdigest()
+        return self.receipts.perform(
+            "codex:private-intent:" + digest, MODEL,
+            lambda: self._invoke(prompt, SCHEMA, "private-intent", timeout=timeout),
+        )
+
+    def _invoke(self, prompt, schema, stage, *, timeout=180):
         with tempfile.TemporaryDirectory(prefix="mtgbuddy-notes-") as directory:
             root = Path(directory)
             schema_path = root / "schema.json"
@@ -162,7 +172,7 @@ class CodexNotes:
             }
             try:
                 result = self.run(cmd, cwd=root, input=prompt, text=True, capture_output=True,
-                                  timeout=180, env=env)
+                                  timeout=timeout, env=env)
             except subprocess.TimeoutExpired:
                 raise ProviderFailure("codex_timeout", uncertain=True) from None
             except OSError:

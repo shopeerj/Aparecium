@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from http.client import HTTPSConnection, HTTPException
 from pathlib import Path
 from secrets import token_urlsafe
+from threading import Lock
 from urllib.parse import urlencode, urlsplit
 
 from .storage import EventConflict, Store, encode, enqueue, trace
@@ -113,8 +114,13 @@ class SeaTalkClient:
         self.file_transport = file_transport
         self.token = ""
         self.expires_at = 0.0
+        self.token_lock = Lock()
 
     def _access_token(self, *, force=False) -> str:
+        with self.token_lock:
+            return self._refresh_token(force)
+
+    def _refresh_token(self, force) -> str:
         if not force and self.token and time.monotonic() < self.expires_at:
             return self.token
         try:
@@ -332,6 +338,11 @@ class SeaTalkSmoke:
             return 200, ACK, False
         text = message.get("text")
         content = text.get("content") if isinstance(text, dict) else None
+        # A forwarded or quoted payload is not a fresh private command.
+        if any(obj.get(key) for obj in (event, message, text or {}) if isinstance(obj, dict)
+               for key in ("quoted_message", "quote_message", "quoted_message_id", "quote",
+                           "is_forwarded", "forwarded", "forward_from")):
+            return 200, ACK, False
         match = PING.fullmatch(content.strip()) if isinstance(content, str) else None
         if not match:
             return self.receive_command(envelope.get("event_id"), employee_code, content)

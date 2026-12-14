@@ -92,6 +92,9 @@ class DryRunTests(unittest.TestCase):
         with running_server(workflow, background=False) as port:
             submit(port, "seatalk", chat_event("foreign-select", "新建项目 Outside", sender="other"))
             submit(port, "seatalk", chat_event("second-request", "本周五灰度上线"))
+            workflow.drain()
+            self.assertFalse(workflow.services.receipts("dispatch"))
+            self.assertIn("选定项目后会发起代听", workflow.services.receipts("send")[-1]["text"])
             submit(port, "seatalk", chat_event("choose-first", "新建项目 Atlas"))
             workflow.drain()
             (dispatch,) = workflow.services.receipts("dispatch")

@@ -98,7 +98,9 @@ class PrivateGuidanceTests(unittest.TestCase):
 
     def test_meeting_links_and_controls_keep_priority(self):
         self.chat("新建项目 Atlas")
-        self.assertIn("归哪个项目", self.chat("可以帮我代听吗？ " + ZOOM_URL))
+        self.assertIn("没有发起代听", self.chat("可以帮我代听吗？ " + ZOOM_URL))
+        self.assertFalse(self.state()["project_pending"])
+        self.assertIn("归哪个项目", self.chat(ZOOM_URL))
         self.chat("1")
         self.assertEqual(1, len(self.workflow.services.receipts("dispatch")))
         self.assertIn("会议状态", self.chat("会议状态"))
@@ -113,7 +115,9 @@ class PrivateGuidanceTests(unittest.TestCase):
             self.assertIn("我是 Aparecium", self.chat(greeting))
             self.assertEqual(before, self.state())
         self.assertFalse(self.workflow.services.receipts("dispatch"))
-        self.chat("选择项目 hi")
+        self.assertIn("重新核对", self.chat("选择项目 hi"))
+        self.assertFalse(self.workflow.services.receipts("dispatch"))
+        self.chat("1")
         self.assertEqual(1, len(self.workflow.services.receipts("dispatch")))
 
     def test_quoted_request_cannot_dispatch_import_or_pass_a_zoom_password_to_model(self):

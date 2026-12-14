@@ -44,6 +44,30 @@ CREATE TABLE IF NOT EXISTS project_chat_context (
     choices TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY(owner, chat)
 );
+CREATE TABLE IF NOT EXISTS private_invites (
+    event_id TEXT PRIMARY KEY REFERENCES project_pending(event_id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    policy TEXT NOT NULL,
+    offered_at REAL,
+    offer_key TEXT
+);
+CREATE TABLE IF NOT EXISTS recent_join_prompts (
+    owner TEXT NOT NULL, chat TEXT NOT NULL, phrase TEXT NOT NULL, expires REAL NOT NULL,
+    PRIMARY KEY(owner, chat, phrase)
+);
+CREATE TABLE IF NOT EXISTS join_confirmation (
+    owner TEXT NOT NULL, chat TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id),
+    project_name TEXT NOT NULL, event_id TEXT NOT NULL, url TEXT NOT NULL,
+    phrase TEXT NOT NULL, expires REAL NOT NULL, policy TEXT NOT NULL,
+    PRIMARY KEY(owner, chat)
+);
+CREATE TABLE IF NOT EXISTS private_language (
+    owner TEXT NOT NULL, chat TEXT NOT NULL, locale TEXT NOT NULL, PRIMARY KEY(owner, chat)
+);
+CREATE TABLE IF NOT EXISTS pending_query (
+    event_id TEXT PRIMARY KEY REFERENCES project_pending(event_id) ON DELETE CASCADE,
+    plan TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS project_materials (
     event_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),
