@@ -12,6 +12,9 @@ from . import _HISTORY_QUERY, workspace_counts
 
 
 KINDS = ("decision", "position", "confirmation", "proposal", "risk", "task", "task_update")
+SECTION_TITLES = {
+    "decisions": "结论与分歧", "risks": "风险记录", "tasks": "待办", "history": "历史安排",
+}
 STATUSES = ("待执行", "进行中", "已完成", "受阻", "待确认")
 _FINAL = re.compile(r"我.{0,10}(?:与|和|同).{1,32}(?:确认|达成一致)|(?:双方|各方).{0,16}(?:确认|达成一致)")
 _UNCERTAIN = re.compile(
@@ -273,6 +276,19 @@ class ProjectTracker:
                 lines.append(f"{_KIND_LABEL[statement['kind']]}　{detail_text(_display(statement))}")
         return "\n\n".join(lines)
 
+    def project_view(self, db, project_id, owner, sections):
+        self._project(db, project_id, owner)
+        records = self._statements(db, project_id)
+        if not records:
+            return "目前没有可核对的项目进展。可以先添加会议纪要或备注。"
+        render = {
+            "decisions": lambda: "\n\n".join(_decision_lines(_decisions(records))) or "暂无可核对的决定。",
+            "risks": lambda: "\n\n".join(_citation(r) for r in records if r["kind"] == "risk") or "暂无风险记录。",
+            "tasks": lambda: _tasks(records),
+            "history": lambda: _history(records),
+        }
+        return "\n\n".join(f"**{SECTION_TITLES[key]}**\n{render[key]()}" for key in sections)
+
     def answer(self, db, project_id, question, owner, *, workspace=False, thread_id=None, group_id=None):
         project = self._project(db, project_id, owner)
         records = self._statements(db, project_id)
@@ -453,9 +469,8 @@ def _history(records):
     return "\n\n".join(f"- {detail_text(item['text'])}\n{_citation(item)}" for item in reversed(earlier))
 
 
-def _progress(records):
+def _decision_lines(decisions):
     lines = []
-    decisions = _decisions(records)
     for topic, (decision, positions) in decisions.items():
         if _conflict(positions):
             lines.append(f"**{detail_text(topic)}待确认**\n" + "\n".join(_citation(item) for item in positions))
@@ -465,6 +480,12 @@ def _progress(records):
             lines.append(f"**已确认**　{detail_text(decision['text'])}\n{_citation(decision)}")
         elif positions:
             lines.append(f"**{detail_text(topic)}待确认**\n" + "\n".join(_citation(item) for item in positions))
+    return lines
+
+
+def _progress(records):
+    decisions = _decisions(records)
+    lines = _decision_lines(decisions)
     for record in records:
         if record["kind"] == "proposal":
             decision, _ = decisions.get(record["topic"], (None, []))
