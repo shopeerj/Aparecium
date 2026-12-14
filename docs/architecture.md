@@ -34,7 +34,7 @@ flowchart TD
 | 问题 | 从这里开始 | 必须保留的行为 |
 | --- | --- | --- |
 | 谁可以使用 | `seatalk_socket.py`、`seatalk.py`、`team_pilot.py` | 服务范围和成员身份由可信事件及本机配置决定，个人内容按账号隔离 |
-| 怎样处理能力咨询 | `private_guidance.py`、`meeting.py` | 完成身份核验后按本次会话启用的能力给出示例。显式备注和原文查询优先，问候不能代替项目选择或触发派会。识别为咨询时只回原私聊，不触发项目任务 |
+| 怎样处理能力咨询 | `private_guidance.py`、`private_intent.py`、`meeting.py` | 独立的常见中英文能力与代听咨询直接回当前账号可用的指南，按账号和私聊记录语言。显式备注和原文查询优先，问候不能代替项目选择或触发派会 |
 | 怎么判断自然语言 | `private_intent.py`、`codex_notes.py` | `--private-intent` 开启后在工作流写事务外分类，检查结构、原文片段、请求时限和上下文。模型没有执行工具，查询类型直接传到检索层 |
 | 怎么防止误派会 | `invitations.py`、`meeting.py` | 只按原始私聊解析单条邀请。选项目必须对应已投递的项目列表，带说明的邀请必须有当前目标的有效确认。最终派会再次验证本人、项目和授权 |
 | 消息怎样进入项目 | `project_pilot.py`、`meeting.py`、`skills/project_progress/__init__.py` | 项目有独立 ID。待选队列、连续录入及已绑定项目不混用 |

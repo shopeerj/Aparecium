@@ -16,18 +16,20 @@ class Advice:
 
 
 _ABOUT = re.compile(
-    r"(?:(?:你好|嗨|hi|hello)[, ]*)?(?:aparecium[, ]*)?(?:请问|请教一下|我想了解一下|我想了解|我想知道)?"
+    r"(?:(?:你好|嗨|hi|hello)[, ]*)?(?:aparecium[, ]*)?(?:(?:请问|请教一下|我想了解一下|我想了解|我想知道)[, ]*)?"
     r"(?:你好|您好|嗨|在吗|哈喽|hi|hello|hey|help|帮助|使用指南|功能介绍|使用说明|介绍一下(?:你自己)?|"
     r"(?:你|你们|这个(?:机器人|助手)|bot)?(?:是谁|是干什么的|是做什么的|怎么用|有什么用|"
     r"(?:都|目前|现在)?(?:可以|能|能够|支持|会)(?:帮我|帮助我|为我)?(?:做点|做|干|提供|支持|处理|回答)?"
     r"(?:什么|啥|哪些|嘛)(?:事|事情|问题|功能|服务|能力)?|(?:都|目前|现在)?有(?:哪些|什么|啥)(?:功能|能力|用处))|"
-    r"(?:怎么|如何)使用(?:你|这个助手|aparecium)?|what can you do(?: for me)?|who are you|how (?:do i|to) use (?:you|this))"
+    r"(?:怎么|如何)使用(?:你|这个助手|aparecium)?|what can (?:u|you) (?:do(?: for me)?|help me with)|"
+    r"what are your (?:capabilities|features)|who are you|how (?:do i|to) use (?:you|this))"
     r"(?:呢|啊|呀|吗)?"
 )
 _MEETING = re.compile(
     r"(?:请|麻烦)?(?:你|帮我|帮忙|替我|我想|我要|我需要|可以|能不能|能|怎么|如何|发起|开始)*"
     r"(?:代听|旁听|代参会|参加|记录会议|加入)(?:一下|一场|这个|这场|个|下)?(?:zoom)?(?:会议|会)?(?:吗|呢)?"
 )
+_ZOOM_HELP = re.compile(r"how (?:do i get (?:you|u) to|can (?:you|u)) join (?:a |my )?zoom(?: meeting)?")
 _QUESTION = re.compile(
     r"^(?:请问|请帮|能不能|能否|能帮|可以帮|帮我|麻烦你|你(?:能|可以|会|支持|知道|觉得|好)|怎么|如何|"
     r"为什么|什么|谁是|在哪|有没有|我想问|我想让你|帮忙|what|who|why|how|where|when|can you|could you|please)"
@@ -38,6 +40,26 @@ _OUTSIDE = re.compile(
     r"(?:天气|气温|下雨|股票|股价|汇率|讲个笑话|写(?:一首)?诗|订机票|订酒店|订餐|设(?:个|置)?闹钟|"
     r"生成.{0,12}(?:图|海报)|画一|画个|写代码|(?:发|写|发送|撰写)(?:一封|个|一份)?(?:邮件|消息|报告)|订票|weather|tell me a joke)"
 )
+
+
+def _help_topic(clean, compact):
+    if _ABOUT.fullmatch(clean) or _ABOUT.fullmatch(compact):
+        return "capabilities"
+    if (_MEETING.fullmatch(compact) or _ZOOM_HELP.fullmatch(clean)
+            or re.fullmatch(r"(?:怎么|如何)?(?:发起)?(?:zoom)?会议代听", compact)):
+        return "meeting"
+    return None
+
+
+def quick_help(text):
+    """Only whole, standalone help requests can skip private model classification."""
+    if len(text) > 120 or "\n" in text or "\r" in text:
+        return None
+    clean = " ".join(unicodedata.normalize("NFKC", text).casefold().split()).strip(" !?.~。")
+    topic = _help_topic(clean, clean.replace(" ", ""))
+    if topic:
+        return topic, "en" if clean.isascii() else "zh"
+    return None
 
 
 class PrivateGuidance:
@@ -79,14 +101,15 @@ class PrivateGuidance:
         raw = unicodedata.normalize("NFKC", text).strip().casefold()
         clean = raw.strip(" !?.~。「」")
         compact = re.sub(r"\s+", "", clean)
-        if _ABOUT.fullmatch(clean) or _ABOUT.fullmatch(compact):
+        topic = _help_topic(clean, compact)
+        if topic == "capabilities":
             return self._summary("capabilities", "你好，我是 Aparecium")
         if clean.startswith("/"):
             return self._summary("unknown_command", "暂时没有这个命令，你可以这样用")
         if compact.startswith(("备注", "帮我记录", "帮我记下", "帮我记一下", "记录一下", "记一下", "补充", "待确认", "决定", "行动项")):
             return None
         asking = bool("?" in raw or _QUESTION.search(clean))
-        if _MEETING.fullmatch(compact) or re.fullmatch(r"(?:怎么|如何)?(?:发起)?(?:zoom)?会议代听", compact):
+        if topic == "meeting":
             return self._hint("meeting")
         if re.fullmatch(r"(?:怎么|如何)(?:新建|创建)(?:一个)?项目", compact) and "project" in self.tips:
             return Advice("how_to", "新建项目", "发「新建项目 项目名」，例如「新建项目 Atlas」。")

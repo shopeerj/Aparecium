@@ -257,7 +257,9 @@ python3 -m mtgbuddy trial --state-dir .local/trial-auto-01 --recording-limit-sec
 
 **可选的模型识别**　维护者在 `project-seatalk` 启动参数中加入 `--private-intent` 后，已授权私聊会用公司 Codex 辨别普通消息的意图与语言。启用前请告知使用者，原先仅在本地判断的部分私聊文字会传给公司模型。系统替换链接和匹配到的项目名，拦截常见凭据格式。请勿在对话中填写密钥。关闭开关后保留邀请保护，恢复原本地指引。
 
-试用 `what can u do for me?`、`Atlas: what are the open action items?` 或「Atlas 的 ETA 变了吗？」。本批支持中英文引导与查询，保留原始项目内容和引文，`/help` 可沿用英文。法语、西语和印尼语仅含简短能力介绍。会议纪要、线程结果和其他业务状态尚未全面本地化。
+开启后，单独问「你可以帮我做什么」或 `What can u do for me?` 会直接收到当前账号可用的能力介绍，无需等待模型。`/help` 沿用最近识别的中英文，英文概览只显示功能，完整指南保留可复制的实际命令。
+
+试用 `Atlas: what are the open action items?` 或「Atlas 的 ETA 变了吗？」。模型识别普通文字最多等待 8 秒，含 Zoom 邀请的混合消息保留 3 秒限制。等待超时只回用法，不执行操作。原始项目内容和引文保留原文。法语、西语和印尼语仅含简短能力介绍。会议纪要、线程结果和其他业务状态尚未全面本地化。
 
 离线运行 `python3 -B -m unittest discover -s tests -p 'test_private*.py' -v`。其中 [34 个合成用例](tests/private_intent_cases.json) 使用模拟分类器核查回复、项目队列和派会回执。详见[设计与验收](docs/private-intent-thinking.md)。
 
