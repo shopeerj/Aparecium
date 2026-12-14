@@ -6,6 +6,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from . import team_skills
+from .private_guidance import Advice, PrivateGuidance
 from .recall import RecallApproval, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
 from .skills.project_progress import thread_minutes
@@ -65,13 +66,15 @@ class MeetingWorkflow:
         self.group_sync = group_sync
         self.skills = (meeting_notes, project_progress) if projects else (meeting_notes,)
         sections = []
-        if not binding.sample_capture and (binding.zoom_urls or show_meeting_help):
+        can_meet = not binding.sample_capture and (bool(binding.zoom_urls) or show_meeting_help)
+        pdf = bool(projects and workspace_import and workspace_import.download_pdf)
+        workspace = bool(projects and workspace_import and workspace_import.reader)
+        if can_meet:
             sections.append(meeting_notes.guide_section(projects=projects, resident=show_meeting_help,
                                                        shared=binding.team_credit is not None))
         if projects:
             sections.append(project_progress.intake_guide(
-                pdf=bool(self.workspace_import and self.workspace_import.download_pdf),
-                workspace=bool(self.workspace_import and self.workspace_import.reader), samples=binding.sample_capture,
+                pdf=pdf, workspace=workspace, samples=binding.sample_capture,
             ))
         if self.project_research or self.project_tracker:
             sections.append(project_progress.QUERY_GUIDE)
@@ -91,6 +94,16 @@ class MeetingWorkflow:
             sections.append((title, body))
         if self.group_sync:
             sections.append(GROUP_GUIDE)
+        meeting_tip = "发获准的 Zoom 链接，主持人允许录制后，我会代听并整理纪要。"
+        if binding.team_credit:
+            meeting_tip = "发 Zoom 链接，再选项目。主持人允许录制后，我会代听并整理纪要。"
+        elif show_meeting_help:
+            meeting_tip = "先登记本场代听授权，再发 Zoom 链接。我会在会后发回纪要。"
+        self.guidance = PrivateGuidance(
+            meeting=meeting_tip if can_meet else None, projects=projects, pdf=pdf, workspace=workspace,
+            queries=bool(project_research or project_tracker), thread=bool(thread_sync),
+            group=bool(group_sync), views=self.team_views,
+        )
         self.guide = "\n\n".join([
             f"**{PRIVATE_GUIDE_TITLE}**", *(f"**{title}**\n{body}" for title, body in sections),
             "发送「/help」可以再次查看完整指南。",
@@ -205,6 +218,10 @@ class MeetingWorkflow:
             payload["card_title"] = card_title
         enqueue(db, f"reply:{job['job_key']}", "send", meeting_id, payload)
 
+    def _advise(self, db, job, event, advice):
+        trace(db, None, "private_guidance", "pass", advice.intent, cost=0)
+        self._reply(db, job, event, advice.text, card_title=advice.title)
+
     def _command(self, db, job, event):
         if (
             event["chat_type"] != "private"
@@ -261,7 +278,10 @@ class MeetingWorkflow:
                                        research_enabled=self.project_research is not None,
                                        tracking_enabled=self.project_tracker is not None,
                                        workspace_import=self.workspace_import, thread_sync=self.thread_sync,
-                                       group_sync=self.group_sync)
+                                       group_sync=self.group_sync, guidance=self.guidance)
+                if isinstance(result, Advice):
+                    self._advise(db, job, event, result)
+                    return
                 if isinstance(result, SelectedMeeting):
                     self._accept_meeting(db, job, event, result.url, project_id=result.project_id,
                                          created_project=result.created_project)
@@ -269,7 +289,11 @@ class MeetingWorkflow:
                     self._reply(db, job, event, result)
                 project_progress.next_choice(db, event)
                 return
-            self._reply(db, job, event, "请发一条获准的 Zoom 参会链接，或输入 /help 查看用法。")
+            advice = self.guidance.reply(command)
+            if advice:
+                self._advise(db, job, event, advice)
+            else:
+                self._reply(db, job, event, "请发一条获准的 Zoom 参会链接，或输入 /help 查看用法。")
             return
         action, raw_id, legacy_page, page_text = match.groups()
         if raw_id:

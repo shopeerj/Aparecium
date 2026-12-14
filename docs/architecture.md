@@ -7,6 +7,7 @@ flowchart TD
     S[SeaTalk 事件] --> T[TeamPilot 验证账号和私聊]
     T --> P[个人 ProjectPilot]
     P --> W[MeetingWorkflow 作业队列]
+    W -->|咨询和未支持的请求| H
     W -->|Zoom 链接与项目| A[授权与额度]
     A --> R[Recall 入会与转录]
     R --> N[生成与复核纪要]
@@ -30,6 +31,7 @@ flowchart TD
 | 问题 | 从这里开始 | 必须保留的行为 |
 | --- | --- | --- |
 | 谁可以使用 | `seatalk_socket.py`、`seatalk.py`、`team_pilot.py` | 服务范围和成员身份由可信事件及本机配置决定，个人内容按账号隔离 |
+| 怎样处理能力咨询 | `private_guidance.py`、`meeting.py` | 完成身份核验后按本次会话启用的能力给出示例。显式备注和原文查询优先，问候不能代替项目选择或触发派会。识别为咨询时只回原私聊，不触发项目任务 |
 | 消息怎样进入项目 | `project_pilot.py`、`meeting.py`、`skills/project_progress/__init__.py` | 项目有独立 ID。待选队列、连续录入及已绑定项目不混用 |
 | 谁决定派会 | `team_credit.py`、`recall_runtime.py`、`recall.py` | 先核对配置、额度与回执，保留 Zoom 主持人准入及录制控制 |
 | 如何生成纪要 | `codex_notes.py`、[会议规范](../mtgbuddy/skills/meeting_notes/SKILL.md) | 常驻模式使用公司 Codex CLI 的 `gpt-6.2-sol`。生成、复核和修订分开。每版只主动交付一次 |

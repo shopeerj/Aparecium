@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from ...storage import encode, trace
 from ..meeting_notes import detail_text, redact
-from . import _HISTORY_QUERY, workspace_counts
+from . import _HISTORY_QUERY, _OTHER_LINK, _ZOOM_LINK, workspace_counts
 
 
 KINDS = ("decision", "position", "confirmation", "proposal", "risk", "task", "task_update")
@@ -172,8 +172,10 @@ class ProjectTracker:
         ).fetchone()
         if not row:
             raise PermissionError("note is outside the project scope")
+        # A quoted meeting invitation stays local. Keep its credentials out of model evidence.
+        content = _OTHER_LINK.sub(lambda m: "[Zoom 链接]" if _ZOOM_LINK.match(m[0]) else m[0], row["content"])
         evidence = {"1": {"title": "私聊备注", "kind": "note", "speaker": self.owner_label,
-                          "at": row["received_at"], "anchor": "", "offset": 0, "text": _text(row["content"])}}
+                          "at": row["received_at"], "anchor": "", "offset": 0, "text": _text(content)}}
         return self._index(db, row["project_id"], row["name"], f"note:{event_id}", 1, evidence, "reviewed",
                            accepted="已记录这条备注。")
 
