@@ -237,6 +237,47 @@ class PrivateIntentTests(unittest.TestCase):
         with patch.object(self.w.intent_model, "classify_private", side_effect=TimeoutError):
             self.assertIn("Hi, I'm Aparecium", self.chat("what can u do for me?"))
 
+    def test_refusals_and_partial_names_cannot_start_a_meeting(self):
+        for enabled in (False, True):
+            for index, (name, answer) in enumerate((
+                ("North Star", "no"), ("Nonstop launch", "stop"), ("Android", "n"),
+                ("No", "NO"), ("Stop", "stop"), ("不要", "不要"), ("PIC discussion", "i"),
+                ("Renewal", "new"), ("不要代听", "选择项目 不要代听"),
+            )):
+                with self.subTest(name=name, answer=answer, enabled=enabled):
+                    self.create(f"decline-{enabled}-{index}", project=name)
+                    if not enabled:
+                        self.w.intent_model = None
+                    self.chat(ZOOM_URL)
+                    self.chat(answer)
+                    self.assertFalse(self.w.services.receipts("dispatch"))
+                    self.assertEqual(self.counts()["project_pending"], 1)
+                    self.chat("取消这条")
+                    self.assertFalse(self.counts()["project_pending"])
+
+    def test_keyword_filters_invites_but_full_name_or_new_number_selects(self):
+        for name, answer in (("filtered", "1"), ("exact", "PIC discussion")):
+            self.create(name, project="Atlas")
+            self.chat("新建项目 PIC discussion")
+            self.chat(ZOOM_URL)
+            if name == "filtered":
+                reply = self.chat("PIC")
+                self.assertIn("1. PIC discussion", reply)
+                self.assertNotIn("Atlas", reply)
+                self.assertFalse(self.w.services.receipts("dispatch"))
+            self.chat(answer)
+            self.assertEqual(len(self.w.services.receipts("dispatch")), 1)
+            with self.w.store.connect() as db:
+                self.assertEqual(db.execute(
+                    "SELECT name FROM meetings m JOIN projects p ON p.id=m.project_id"
+                ).fetchone()[0], "PIC discussion")
+
+    def test_project_name_must_not_mask_credential_markers(self):
+        self.create("sensitive", project="password")
+        self.chat("my password is synthetic")
+        self.assertFalse(self.w.intent_model.calls)
+        self.assertFalse(self.counts()["project_pending"])
+
     def test_interrupted_private_selection_can_only_resume_with_a_fresh_choice(self):
         self.create("stale")
         self.chat("接下来发的都归 Atlas")

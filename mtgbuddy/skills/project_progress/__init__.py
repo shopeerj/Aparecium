@@ -143,8 +143,11 @@ def _choices(db, owner, chat, projects, pending=None, *, message="", english=Fal
                 "or create a project with “新建项目 Atlas”. Use “取消这条” to skip.")
     heading = "**这条消息归哪个项目？**" if pending else "**你的项目**"
     lines = [heading]
-    if pending and db.execute("UPDATE private_invites SET offered_at=?,offer_key='preparing' WHERE event_id=?",
-                              (time.time(), pending["event_id"])).rowcount:
+    invite = pending and db.execute(
+        "UPDATE private_invites SET offered_at=?,offer_key='preparing' WHERE event_id=?",
+        (time.time(), pending["event_id"]),
+    ).rowcount
+    if invite:
         lines.append("选定项目后会发起代听并使用可用额度。请在 2 分钟内选择。")
     if message:
         lines.append(message)
@@ -153,7 +156,8 @@ def _choices(db, owner, chat, projects, pending=None, *, message="", english=Fal
             f"{index}. {detail_text(project['name'])}" for index, project in enumerate(shown, 1)
         ))
         if pending:
-            lines.append("回复编号、项目全名或唯一关键词。" + (
+            hint = "回复编号或项目全名即可代听。关键词仅用于筛选项目。" if invite else "回复编号、项目全名或唯一关键词。"
+            lines.append(hint + (
                 f"列表展示前 {len(shown)} 个项目，其余项目可用名字选择。" if len(projects) > len(shown) else ""
             ))
     lines.append("请发送「新建项目 项目名」。" if not shown else "也可以发送「新建项目 项目名」。")
@@ -222,7 +226,7 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
     def choices(candidates=projects, *, message=""):
         return _choices(db, owner, chat, candidates, pending, message=message)
 
-    def use(project, content, event_id, waiting=None):
+    def use(project, content, event_id, waiting=None, *, explicit_choice=False):
         query = None
         if waiting:
             saved = db.execute("SELECT plan FROM pending_query WHERE event_id=?", (event_id,)).fetchone()
@@ -238,6 +242,8 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
                         or event["text"].strip() != text or _name(text) != text
                         or re.search(r"[?？\r\n]", text)):
                     return choices(message="这场会议尚未发起。请重新核对项目后再选择。")
+                if not explicit_choice:
+                    return choices([project], message="尚未发起代听。请核对下方项目后回复编号。")
             elif invitations.direct(event["text"].strip(), projects) != (project["id"], content):
                 return "没有发起代听。请用完整项目名和单条 Zoom 链接。"
         return _use(
@@ -303,7 +309,9 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
         project = _project(db, owner, name)
         trace(db, None, "project_selection", "pass", "project_created")
         if pending:
-            result = use(project, pending["content"], pending["event_id"], pending)
+            # The supported 新建「项目」，这场归它。 syntax quotes only the name.
+            result = use(project, pending["content"], pending["event_id"], pending,
+                         explicit_choice=invitations.safe_name(name))
             if isinstance(result, SelectedMeeting):
                 return SelectedMeeting(result.project_id, result.url, created_project=True)
             return f"已创建「{detail_text(name)}」。" + (f"\n\n{result}" if result else "")
@@ -322,7 +330,7 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
         project = by_id.get(snapshot[index]) if 0 <= index < len(snapshot) else None
         if not project:
             return choices(message="这个编号没有对应当前这条消息，请按下方列表选择。")
-        return use(project, pending["content"], pending["event_id"], pending)
+        return use(project, pending["content"], pending["event_id"], pending, explicit_choice=True)
 
     # Prefer explicit inline scope over treating the next message as a selection.
     scope, content = _scoped_input(text, projects)
@@ -345,7 +353,8 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
         if len(matches) > 1:
             return choices(matches, message="找到多个匹配项目，请回复编号或全名。")
         if len(matches) == 1:
-            return use(matches[0], pending["content"], pending["event_id"], pending)
+            return use(matches[0], pending["content"], pending["event_id"], pending,
+                       explicit_choice=(_key(target) == matches[0]["name_key"] and invitations.safe_name(target)))
     if selection:
         return choices(message="当前没有这项选择。可用「项目名：内容」直接提交。")
     if scope is not None:

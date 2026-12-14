@@ -252,7 +252,7 @@ class MeetingWorkflow:
             trace(db, None, "seatalk_binding", "fail", "unbound_sender_or_chat")
             return
         ticket = invitations.take_choice(db, self.binding)
-        confirmation = invitations.take_confirmation(db, self.binding, event["text"].strip())
+        confirmation = invitations.take_confirmation(db, self.binding, event["text"].strip(), selecting=bool(ticket))
         if confirmation is not None:
             if isinstance(confirmation, str):
                 self._reply(db, job, event, confirmation)

@@ -12,7 +12,8 @@ TTL = 120
 ZOOM = re.compile(r"https?://(?:[\w-]+\.)*zoom\.us(?::443)?/(?:j|my)/", re.I)
 CONFIRM = re.compile(r"(?:确认代听|confirm join)(?:\s+.*)?", re.I)
 NEGATIVE = re.compile(r"不要|不用|别|请勿|暂不|先不|无需|不需要|取消|如果|假如|怎么|如何|举例|示例|为什么|[“”「」\"？?]"
-                      r"|\b(?:not|never|don't|don’t|why|how|if|example|cancel|without)\b", re.I)
+                      r"|\b(?:no|nope|stop|not|never|don't|don’t|why|how|if|example|cancel|without)\b", re.I)
+DECLINE = re.compile(r"(?:n|no|nope|stop|don't(?: join)?|don’t(?: join)?|不用了?|不要了?|别|先不|暂不|算了)[.。!！]*", re.I)
 
 
 def link(text):
@@ -28,11 +29,15 @@ def link(text):
     return url
 
 
+def safe_name(name):
+    return not NEGATIVE.search(name) and not DECLINE.fullmatch(name.strip())
+
+
 def direct(text, projects):
     if link(text):
         return None, text
     prefix = re.fullmatch(r"([^:：\r\n]+)[：:][ \t]*(\S+)", text)
-    if prefix and link(prefix[2]) and not NEGATIVE.search(prefix[1]):
+    if prefix and link(prefix[2]) and safe_name(prefix[1]):
         for project in projects:
             if prefix[1].strip().casefold() == project["name"].casefold():
                 return project["id"], prefix[2]
@@ -104,7 +109,7 @@ def prompt(db, binding, event, project, text, english):
             f"请在 2 分钟内回复「{phrase}」，或回复「取消」。目前尚未发起代听。")
 
 
-def take_confirmation(db, binding, text):
+def take_confirmation(db, binding, text, *, selecting=False):
     keys = binding.sender, binding.chat
     row = db.execute("SELECT * FROM join_confirmation WHERE owner=? AND chat=?", keys).fetchone()
     if row:
@@ -124,6 +129,11 @@ def take_confirmation(db, binding, text):
             ).fetchone()
         ):
             return row
+    if (row or selecting) and DECLINE.fullmatch(text):
+        if selecting:
+            return ("No meeting started. Send “取消这条” to discard the invitation."
+                    if text.isascii() else "没有发起代听。发「取消这条」可移除这条邀请。")
+        return "Invitation cancelled." if text.isascii() else "已取消本次代听邀请。"
     if CONFIRM.fullmatch(text) or text.casefold() in ("yes", "ok", "cancel", "确认", "好的", "取消"):
         return ("No action taken. Please resend the invitation or choose a project from the current list."
                 if text.isascii() else "未发起新操作。请重新发送邀请，或按当前列表选择项目。")

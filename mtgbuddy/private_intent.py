@@ -187,7 +187,9 @@ def process(workflow):
     reason = "input_withheld"
     result = None
     remaining = payload["deadline"] - time.time()
-    if model and 0 < remaining <= BUDGET and len(data["text"]) <= 1200 and not _SECRET.search(data["text"]):
+    # Inspect before replacing names too. A project named "password" can mask a credential label.
+    if (model and 0 < remaining <= BUDGET and len(data["text"]) <= 1200
+            and not _SECRET.search(_URL.sub("[link]", event["text"])) and not _SECRET.search(data["text"])):
         try:
             result = _validate(model.classify_private(data, event_key=signature, timeout=remaining), data)
             reason = result["intent"]
