@@ -152,6 +152,34 @@ def _preflight(prefix):
         raise ValueError("上游写入成员或外部工作流审批策略已变化，请先复核")
 
 
+def check_candidate(data, base, head, tree):
+    """Prove exactly which tree GitHub would merge. Only GitHub can authorize the update."""
+    threads = data["reviewThreads"]
+    if (data["baseRefOid"] != base or data["headRefOid"] != head or data["isDraft"]
+            or data["isInMergeQueue"] or data["mergeable"] != "MERGEABLE"
+            or data["reviewDecision"] not in (None, "APPROVED")
+            or threads["pageInfo"]["hasNextPage"] or any(not row["isResolved"] for row in threads["nodes"])):
+        raise ValueError("PR 版本、讨论或审查状态未通过")
+    candidate = data["potentialMergeCommit"]
+    if (not candidate or candidate["tree"]["oid"] != tree
+            or [p["oid"] for p in candidate["parents"]["nodes"]] != [base, head]):
+        raise ValueError("GitHub 候选合并树与已审版本不一致")
+
+
+def _verify_candidate(number, base, head, tree):
+    query = """query($number: Int!) {
+      repository(owner:"shopeerj",name:"Aparecium") {
+        pullRequest(number:$number) {
+          baseRefOid headRefOid isDraft isInMergeQueue mergeable reviewDecision
+          reviewThreads(first:100) { pageInfo { hasNextPage } nodes { isResolved } }
+          potentialMergeCommit { tree { oid } parents(first:3) { nodes { oid } } }
+        }
+      }
+    }"""
+    response = api("graphql", "-f", f"query={query}", "-F", f"number={number}")
+    check_candidate(response["data"]["repository"]["pullRequest"], base, head, tree)
+
+
 def _team_review(number, base, head):
     with tempfile.TemporaryDirectory() as tmp:
         git(tmp, "init", "-q")
@@ -164,6 +192,7 @@ def _team_review(number, base, head):
         print("检查通过，合入后的命令和展示顺序")
         for view in views.values():
             print(view.command, view.description)
+        return git(tmp, "rev-parse", head + "^{tree}").decode().strip()
 
 
 def review(number, *, publish=None, verify=None, reviewed_base=None, owner_core=False):
@@ -187,8 +216,9 @@ def review(number, *, publish=None, verify=None, reviewed_base=None, owner_core=
         print("RJ 核心变更，仅核对身份和提交。请单独审阅代码和回归结果。")
         if git(root, "merge-base", base, head).decode().strip() != base:
             raise ValueError("核心分支需要同步 main")
+        tree = git(root, "rev-parse", head + "^{tree}").decode().strip()
     else:
-        _team_review(number, base, head)
+        tree = _team_review(number, base, head)
     print("PR", number, "base", base, "head", head)
     if not (publish or verify):
         return
@@ -196,6 +226,7 @@ def review(number, *, publish=None, verify=None, reviewed_base=None, owner_core=
     description = attestation(number, base, owner_core)
     if verify:
         check_status(api(f"{prefix}/commits/{head}/statuses?per_page=100"), description)
+        _verify_candidate(number, base, head, tree)
     current = api(path)
     if current["number"] != number or identity(current, owner_core) != (base, head):
         raise ValueError("审核期间有新提交")
@@ -205,10 +236,12 @@ def review(number, *, publish=None, verify=None, reviewed_base=None, owner_core=
         check_status([status], description)
         print(CONTEXT, "success")
     elif (current["draft"] or current.get("auto_merge") or current.get("mergeable") is not True
-          or current.get("mergeable_state") != "clean"):
+          or current.get("mergeable_state") not in ("clean", "blocked")):
         raise ValueError("PR 尚未就绪，或存在未解决的合入限制")
     else:
-        print("合入前校验通过。请仅合入上述 head。")
+        # The aggregate state can include the owner-only update rule. Never override a server denial.
+        print("候选树和门禁核验通过。GitHub 状态", current["mergeable_state"])
+        print("只允许向普通合并接口提交已审 head。若 GitHub 拒绝，停止合入。")
 
 
 def main():

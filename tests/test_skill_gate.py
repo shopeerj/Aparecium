@@ -189,6 +189,7 @@ class SkillBoundary(unittest.TestCase):
         changed = dict(self.pr, head=dict(self.pr["head"], sha="5" * 40))
         with patch.object(gate, "__file__", str(self.root / "mtgbuddy" / "skill_gate.py")), \
                 patch.object(gate, "git", side_effect=local_only), patch.object(gate, "_preflight"), \
+                patch.object(gate, "_verify_candidate") as candidate, \
                 patch("builtins.print"):
             with patch.object(gate, "api", side_effect=[self.user, self.pr, changed]) as calls:
                 with self.assertRaisesRegex(ValueError, "新提交"):
@@ -201,4 +202,23 @@ class SkillBoundary(unittest.TestCase):
             with patch.object(gate, "api", side_effect=[self.user, self.pr, [status], self.pr]) as calls:
                 gate.review(42, verify=self.head, reviewed_base=self.base)
                 self.assertTrue(all(len(c.args) == 1 for c in calls.call_args_list))
+            candidate.assert_called_once_with(42, self.base, self.head, self.git("rev-parse", self.head + "^{tree}"))
             self.assertFalse(self.file.exists())
+
+    def test_candidate_must_match_reviewed_tree_parents_and_resolved_threads(self):
+        parents = [{"oid": self.base}, {"oid": self.head}]
+        data = {"isDraft": False, "isInMergeQueue": False, "mergeable": "MERGEABLE", "reviewDecision": None,
+                "baseRefOid": self.base, "headRefOid": self.head,
+                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                "potentialMergeCommit": {"tree": {"oid": "tree"}, "parents": {"nodes": parents}}}
+        gate.check_candidate(data, self.base, self.head, "tree")
+        for change in ({"headRefOid": "other"}, {"isDraft": True}, {"reviewDecision": "CHANGES_REQUESTED"},
+                       {"mergeable": "CONFLICTING"}, {"potentialMergeCommit": None},
+                       {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": [{"isResolved": False}]}}):
+            with self.assertRaises(ValueError):
+                gate.check_candidate(dict(data, **change), self.base, self.head, "tree")
+        with self.assertRaises(ValueError):
+            gate.check_candidate(data, self.base, self.head, "wrong-tree")
+        parents.reverse()
+        with self.assertRaises(ValueError):
+            gate.check_candidate(data, self.base, self.head, "tree")

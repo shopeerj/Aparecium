@@ -20,13 +20,13 @@ python3 -m unittest discover -s tests -q
 python3 -m mtgbuddy.skill_gate --pr 42 --reviewed-base BASE_SHA --publish HEAD_SHA
 ```
 
-5. 只有 RJ 另行明确同意，才以同一 SHA 合入。将已审 PR 标为就绪，执行以下只读检查。检查器重新检查每个团队提交并核对 GitHub 中最新的同名状态、发布者固定 ID、PR 编号、检查模式、基线和目标提交。遇到过期、来源不符或规则变化会停止。
+5. 只有 RJ 另行明确同意，才以同一 SHA 合入。将已审 PR 标为就绪，执行以下只读检查。检查器重新检查每个团队提交并核对 GitHub 中最新的同名状态、发布者固定 ID、PR 编号、检查模式、基线和目标提交。同时核对候选合并树、两个父提交和讨论状态。遇到过期、来源不符或规则变化会停止。
 
 ```sh
 python3 -m mtgbuddy.skill_gate --pr 42 --reviewed-base BASE_SHA --verify HEAD_SHA
 ```
 
-核对无未解决讨论或拦截，只有检查成功才用 GitHub CLI 的 `--match-head-commit HEAD_SHA` 绑定已审提交合入。不要开自动合并或绕过规则。若提交或基线变化则重新审核。发布另行安排，确认常驻版本、重启和私聊回归。
+只有核验成功才用普通合并接口的 `sha` 参数绑定已审提交。负责人专属的更新限制可能使 GitHub 汇总状态显示 `blocked`。本地核验只确认已审内容和检查结果，最终由 GitHub 判定是否允许合入。若服务器拒绝，立即停止，不得使用管理覆盖、自动合并或调整门禁放行。若提交或基线变化则重新审核。发布另行安排，确认常驻版本、重启和私聊回归。
 
 ## RJ 核心变更
 
