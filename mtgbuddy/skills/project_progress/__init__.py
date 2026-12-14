@@ -54,8 +54,17 @@ _THREAD_MINUTES = re.compile(r"^(?:线程纪要|(?:查看|生成|整理)线程�
 _GROUP_BIND = re.compile(r"绑定群聊(?:\s+(.+))?")
 
 
+_READ_REQUEST = re.compile(
+    r"^(?:(?:请|麻烦)?(?:你)?(?:帮我|给我)?(?:查一下|查查|查看|查询|看看|看一下|查|看))?"
+    r"(?:我的|目前的|最近的|最新的|当前的)?(?:项目)?(?:进展|待办|原文|原话)(?:有哪些|是什么|怎么样|如何)?[吧呢吗。？?]?$"
+)
+
+
 def _is_query(text):
-    return _QUERY.search(text) or _HISTORY_QUERY.fullmatch(text) or _THREAD_MINUTES.fullmatch(text)
+    if re.match(r"^(?:备注|补充|记录一下|记一下)[：:\s]", text):
+        return False
+    return (_QUERY.search(text) or _HISTORY_QUERY.fullmatch(text)
+            or _THREAD_MINUTES.fullmatch(text) or _READ_REQUEST.fullmatch(text))
 
 
 @dataclass(frozen=True)
@@ -191,7 +200,7 @@ def _scoped_input(text, projects):
 
 
 def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, tracking_enabled=False, workspace_import=None,
-          thread_sync=None, group_sync=None):
+          thread_sync=None, group_sync=None, guidance=None):
     text = _project_command(text)
     owner, chat = event["sender"], event["chat"]
     projects = db.execute(
@@ -302,6 +311,13 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
         return error
     if not group_sync and _GROUP_BIND.fullmatch(content):
         return "当前私聊尚未启用群聊绑定。"
+    # Preserve literal notes, file uploads and the current numbered selection across side questions.
+    if (guidance and not selection and not event.get("pdf") and not event.get("thread_project")
+            and content not in zoom_urls and not _HISTORY_QUERY.fullmatch(content)
+            and not _THREAD_MINUTES.fullmatch(content) and not (pending and _matches(projects, target))):
+        advice = guidance.reply(content, scoped=scope is not None)
+        if advice:
+            return advice
     if pending and (scope is None or _matches(projects, target)):
         matches = _matches(projects, target)
         if len(matches) > 1:
