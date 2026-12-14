@@ -135,10 +135,90 @@ class PrivateIntentTests(unittest.TestCase):
                     self.assertIn("Zoom", reply)
                     self.assertNotIn("PDF", reply)
                     self.assertIn("Aparecium guide", self.chat("/help"))
-                    self.assertEqual(len(self.w.intent_model.calls), 1)
+                    self.assertFalse(self.w.intent_model.calls)
                 if expected == "keep_pending":
                     with self.w.store.connect() as db:
                         self.assertEqual(db.execute("SELECT content FROM project_pending").fetchone()[0], ZOOM_URL)
+
+    def test_bilingual_help_is_local_even_with_a_pending_invite(self):
+        self.create("switch")
+        self.chat(ZOOM_URL)
+        before = self.counts()
+        with patch.object(self.w.intent_model, "classify_private", side_effect=AssertionError("unexpected call")):
+            for text, marker in (
+                ("What can u do for me?", "Hi, I'm Aparecium"),
+                ("/help", "Aparecium guide"),
+                ("你可以帮我做什么", "你好，我是 Aparecium"),
+                ("/help", "使用指南"),
+                ("What  are your capabilities？", "Hi, I'm Aparecium"),
+                ("请问，你可以帮我做什么？", "你好，我是 Aparecium"),
+                ("How do I get you to join Zoom?", "Send an approved Zoom link"),
+                ("你能帮我代听吗？", "代听会议"),
+            ):
+                sent = len(self.w.services.receipts("send"))
+                answer = self.chat(text)
+                self.assertIn(marker, answer)
+                self.assertIn("/help", answer)
+                self.assertEqual(len(self.w.services.receipts("send")), sent + 1)
+                if marker == "Hi, I'm Aparecium":
+                    self.assertNotRegex(answer, r"[\u3400-\u9fff]")
+                self.assertEqual(before, self.counts())
+        self.assertIn("重新核对", self.chat("1"))
+        self.assertFalse(self.w.services.receipts("dispatch"))
+        with self.w.store.connect() as db:
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM trace WHERE stage='private_intent' AND reason LIKE 'local_%' AND cost=0"
+            ).fetchone()[0], 6)
+
+    def test_text_classification_accepts_cold_start_but_discards_expired_result(self):
+        for delay in (4.5, 8.5):
+            self.create(f"slow-{delay}")
+            with patch("mtgbuddy.private_intent.time.time", return_value=1000) as clock:
+                def classify(data, *, timeout, event_key):
+                    self.assertEqual(timeout, 8)
+                    clock.return_value += delay
+                    return result("query", section="tasks")
+                with patch.object(self.w.intent_model, "classify_private", side_effect=classify):
+                    reply = self.chat("Could you list the remaining tasks for Atlas?")
+            if delay < 8:
+                self.assertIn("No verified", reply)
+            else:
+                self.assertIn("Nothing was changed", reply)
+                self.assertIn("/help", reply)
+                self.assertNotIn("No verified", reply)
+            self.assertFalse(self.counts()["project_pending"])
+            self.assertFalse(self.w.services.receipts("dispatch"))
+
+    def test_timeout_does_not_assume_help_for_mixed_requests_or_process_a_note(self):
+        self.create("other")
+        self.chat("接下来发的都归 Atlas")
+        before = self.counts()
+        with patch.object(self.w.intent_model, "classify_private", side_effect=TimeoutError) as classify:
+            for text, marker in (("你可以帮我做什么？Please reply in English.", "Nothing was changed"),
+                                 ("What can u do for me? Please respond in Chinese.", "未执行任何操作"),
+                                 ("What can u do for me? " + ZOOM_URL, "Nothing was changed"),
+                                 ("有哪些适合我的玩法", "未执行任何操作")):
+                response = self.chat(text)
+                self.assertIn(marker, response)
+                self.assertIn("Zoom", response)
+                self.assertIn("/help", response)
+                self.assertNotIn(ZOOM_URL, response)
+                self.assertEqual(before, self.counts())
+            self.assertEqual(classify.call_count, 4)
+        self.assertFalse(self.w.services.receipts("dispatch"))
+
+    def test_expired_material_cannot_write_even_during_intake(self):
+        self.create("expired")
+        self.chat("接下来发的都归 Atlas")
+        before = self.counts()
+        with patch("mtgbuddy.private_intent.time.time", return_value=1000) as clock:
+            def late(*args, **kwargs):
+                clock.return_value += private_intent.TEXT_BUDGET
+                return result("material", purpose="inform")
+            with patch.object(self.w.intent_model, "classify_private", side_effect=late):
+                self.assertIn("Nothing was changed", self.chat("The ship date changed"))
+        self.assertEqual(self.counts(), before)
+        self.assertIn("使用指南", self.chat("/help"))
 
     def test_wrong_model_output_has_no_authority(self):
         for i, prediction in enumerate((
@@ -382,13 +462,17 @@ class PrivateIntentTests(unittest.TestCase):
         self.assertFalse(send("member", "forward", ZOOM_URL, is_forwarded=True))
         self.assertFalse(send("owner", "quoted", ZOOM_URL, quoted_message_id="example"))
         self.assertTrue(send("member", "english", "what can u do for me?"))
+        self.assertFalse(model.calls)
         self.assertTrue(send("owner", "cn", "/help"))
         self.assertTrue(send("member", "en", "/help"))
         self.assertEqual([who for who, _ in sent], ["member", "owner", "member"])
         self.assertIn("Hi, I'm Aparecium", sent[0][1])
         self.assertIn("使用指南", sent[1][1])
         self.assertIn("Aparecium guide", sent[2][1])
+        self.assertTrue(send("member", "paraphrase", "Could you walk me through where you can help?"))
         self.assertEqual(len(model.calls), 1)
+        self.assertEqual(model.calls[0]["context_language"], "en")
+        self.assertEqual(sent[-1][0], "member")
 
     def test_numeric_reply_to_mixed_invite_in_intake_is_not_a_note(self):
         self.create("intake")
