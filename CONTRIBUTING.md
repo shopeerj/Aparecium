@@ -59,6 +59,6 @@ git push -u origin codex/release-check
 gh pr create --draft --repo shopeerj/Aparecium --base main --head "$(gh api user --jq .login):codex/release-check"
 ```
 
-PR 说明写清命令、使用场景、输入样例、预期结果、删除或改名影响和测试结果。检查整个分支的每次提交，最多 100 个，不能夹带或先改再还原核心文件。发现基础能力不足时说明具体缺口，交 RJ 另行处理。
+PR 说明写清命令、使用场景、输入样例、预期结果、删除或改名影响和测试结果。检查整个分支的每次提交，最多 100 个。中间版本也必须全部是合法清单，不能夹带或先改再还原核心文件。发现基础能力不足时说明具体缺口，交 RJ 另行处理。
 
 提交 PR 后停止。等待 RJ 在可信环境审核。检查尚未运行时 GitHub 会显示等待中，追加提交会需要重新检查。合入后由 RJ 决定何时发布，PR 本身不会更新线上服务。
