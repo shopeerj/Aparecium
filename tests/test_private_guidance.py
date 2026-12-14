@@ -104,3 +104,49 @@ class PrivateGuidanceTests(unittest.TestCase):
         self.assertIn("会议状态", self.chat("会议状态"))
         self.assertNotIn("暂时不支持", self.chat("查看纪要"))
         self.assertIn("使用指南", self.chat("/help"))
+
+    def test_greeting_is_not_a_keyword_for_an_invitation_in_the_queue(self):
+        self.chat("新建项目 Weekly Highlights")
+        self.chat(ZOOM_URL)
+        before = self.state()
+        for greeting in ("hi", "Hi!", "你可以做什么。"):
+            self.assertIn("我是 Aparecium", self.chat(greeting))
+            self.assertEqual(before, self.state())
+        self.assertFalse(self.workflow.services.receipts("dispatch"))
+        self.chat("选择项目 hi")
+        self.assertEqual(1, len(self.workflow.services.receipts("dispatch")))
+
+    def test_quoted_request_cannot_dispatch_import_or_pass_a_zoom_password_to_model(self):
+        self.chat("新建项目 Atlas")
+        invitation = ZOOM_URL + "?pwd=fixture-passcode"
+        note = "备注：帮我代听 " + invitation
+        self.chat("Atlas：" + note)
+        self.chat(note)
+        self.chat("1")
+        self.assertIn("未发起新的代听", self.chat("不要帮我代听 " + invitation))
+        self.assertFalse(self.workflow.services.receipts("dispatch"))
+        with self.workflow.store.connect() as db:
+            notes = db.execute("SELECT kind, content FROM project_materials").fetchall()
+            self.assertEqual([tuple(row) for row in notes], [("note", note)] * 2)
+            evidence = [row[0] for row in db.execute("SELECT evidence FROM project_sources")]
+            self.assertEqual(2, len(evidence))
+            for value in evidence:
+                self.assertNotIn("fixture-passcode", value)
+                self.assertIn("Zoom 链接", value)
+
+    def test_query_keywords_inside_a_quote_cannot_trigger_help_or_start_a_meeting(self):
+        self.chat("新建项目 Atlas")
+        for query in ("查看原文 谁可以支持 PDF？", "查原文 线程怎么绑定？", "查看原文 帮我代听 " + ZOOM_URL):
+            self.assertIn("原文", self.chat("Atlas：" + query, responses=2))
+        self.assertFalse(self.state()["project_materials"])
+        self.assertFalse(self.workflow.services.receipts("dispatch"))
+        self.assertIn("查看纪要", self.chat("怎么查看会议纪要？"))
+
+    def test_unavailable_action_with_a_project_keyword_does_not_get_archived(self):
+        self.chat("新建项目 Atlas")
+        self.chat("接下来发的都归 Atlas")
+        before = self.state()
+        for text in ("帮我发邮件问项目进展", "我想让你帮忙写一封邮件", "帮我查一下今天的天气和项目进度"):
+            self.assertIn("暂时不支持", self.chat(text))
+        self.assertIn("Zoom", self.chat("能不能帮我做会议纪要"))
+        self.assertEqual(before, self.state())

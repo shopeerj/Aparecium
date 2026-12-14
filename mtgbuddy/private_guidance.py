@@ -30,13 +30,13 @@ _MEETING = re.compile(
 )
 _QUESTION = re.compile(
     r"^(?:请问|请帮|能不能|能否|能帮|可以帮|帮我|麻烦你|你(?:能|可以|会|支持|知道|觉得|好)|怎么|如何|"
-    r"为什么|什么|谁是|在哪|有没有|我想问|what|who|why|how|where|when|can you|could you|please)"
+    r"为什么|什么|谁是|在哪|有没有|我想问|我想让你|帮忙|what|who|why|how|where|when|can you|could you|please)"
     r"|(?:吗|呢|么|怎么样|好不好|是什么|几点了|多少钱|多少|是啥|什么)$"
 )
 _PROJECT = re.compile(r"进展|进度|待办|原文|原话|负责人|谁负责|谁来跟进|何时上线|什么时候上线|上线时间|项目材料|历史安排|线程纪要")
 _OUTSIDE = re.compile(
     r"(?:天气|气温|下雨|股票|股价|汇率|讲个笑话|写(?:一首)?诗|订机票|订酒店|订餐|设(?:个|置)?闹钟|"
-    r"生成.{0,12}(?:图|海报)|画一|画个|写代码|发邮件|写邮件|发消息|订票|weather|tell me a joke)"
+    r"生成.{0,12}(?:图|海报)|画一|画个|写代码|(?:发|写|发送|撰写)(?:一封|个|一份)?(?:邮件|消息|报告)|订票|weather|tell me a joke)"
 )
 
 
@@ -72,10 +72,12 @@ class PrivateGuidance:
         return Advice("how_to", label, tip)
 
     def reply(self, text, *, scoped=False):
+        if re.search(r"https?://", text, re.I) and re.search(r"(?:不用|不要|请勿|别|不需要|取消|暂不|先不).{0,12}(?:代听|入会|参会|加入)", text):
+            return Advice("no_dispatch", "未发起新的代听", "这条消息没有触发入会。若要结束正在进行的代听，请发「停止代听」。")
         if re.search(r"https?://", text, re.I) or "\n" in text.strip():
             return None  # Keep materials and invitations on their existing paths.
         raw = unicodedata.normalize("NFKC", text).strip().casefold()
-        clean = raw.strip(" !?.~「」")
+        clean = raw.strip(" !?.~。「」")
         compact = re.sub(r"\s+", "", clean)
         if _ABOUT.fullmatch(clean) or _ABOUT.fullmatch(compact):
             return self._summary("capabilities", "你好，我是 Aparecium")
@@ -89,7 +91,7 @@ class PrivateGuidance:
         if re.fullmatch(r"(?:怎么|如何)(?:新建|创建)(?:一个)?项目", compact) and "project" in self.tips:
             return Advice("how_to", "新建项目", "发「新建项目 项目名」，例如「新建项目 Atlas」。")
         if asking and re.search(r"(?:怎么|如何|支持|可以|能否|能不能|能帮|能上传|会不会)", compact):
-            for pattern, key in (("代听|代参会|参会", "meeting"), ("pdf", "pdf"), ("线程|thread", "thread"),
+            for pattern, key in (("代听|代参会|参会|(?:支持|生成|做|整理|写)(?:一份)?会议纪要", "meeting"), ("pdf", "pdf"), ("线程|thread", "thread"),
                                  ("群聊", "group"), ("导入文档", "workspace"), ("新建项目|添加材料|记录备注", "project")):
                 if re.search(pattern, compact):
                     return self._hint(key)
@@ -103,10 +105,10 @@ class PrivateGuidance:
             return self._hint("query")
         if re.fullmatch(r"(?:你)?(?:能|可以|支持|能不能)(?:帮我)?(?:查|查询|查看|看)(?:项目)?(?:进展|进度|待办|原话|原文)吗?", compact):
             return self._hint("query")
-        if _PROJECT.search(clean):
-            return None
         if _OUTSIDE.search(clean) and (asking or re.match(r"^(?:(?:今天|明天)(?:天气|气温)$|查询|查一下|讲|写|订|生成|画|tell )", clean)):
             return self._summary("outside", "这项需求暂时不支持")
+        if _PROJECT.search(clean):
+            return None
         if scoped:
             return None
         if clean in ("谢谢", "谢谢你", "谢谢啦", "thanks", "thank you"):

@@ -41,10 +41,9 @@ def intake_guide(*, pdf, workspace, samples):
 _NAME = re.compile(r"[^:\r\n\t]{1,40}")
 _ZOOM_LINK = re.compile(r"https?://(?:[\w-]+\.)*zoom\.us(?::443)?/(?:j|my)/", re.IGNORECASE)
 _OTHER_LINK = re.compile(r"https?://[^\s，。；〕»」]+", re.IGNORECASE)
-_QUERY = re.compile(
-    r"^(?:查看项目材料|最新进展|查看进展|查待办|有哪些待办|看看待办|查原文|查看原文|查看历史原文)"
-    r"|(?:[？?]|有什么进展|还有哪些待办|负责人是谁|什么时候上线|原话是什么)$"
-)
+_NOTE = re.compile(r"^(?:备注|补充|记录一下|记一下|帮我记下|帮我记录|帮我记一下)[：:\s]")
+_DIRECT_QUERY = re.compile(r"^(?:查看项目材料|最新进展|查看进展|查待办|有哪些待办|看看待办|查原文|查看原文|查看历史原文)")
+_QUERY = re.compile(r"(?:[？?]|有什么进展|还有哪些待办|负责人是谁|什么时候上线|原话是什么)$")
 _HISTORY_QUERY = re.compile(
     r"^(?:(?:查看|看看|查询)(?:项目历史|历史安排|历史决定)|"
     r"(?:之前|此前|原来|最初)(?:的)?(?:安排|计划|决定|结论)(?:是什么|是怎样的|怎么定的))"
@@ -61,9 +60,9 @@ _READ_REQUEST = re.compile(
 
 
 def _is_query(text):
-    if re.match(r"^(?:备注|补充|记录一下|记一下)[：:\s]", text):
+    if _NOTE.match(text):
         return False
-    return (_QUERY.search(text) or _HISTORY_QUERY.fullmatch(text)
+    return (_DIRECT_QUERY.match(text) or _QUERY.search(text) or _HISTORY_QUERY.fullmatch(text)
             or _THREAD_MINUTES.fullmatch(text) or _READ_REQUEST.fullmatch(text))
 
 
@@ -93,6 +92,8 @@ def _project_command(text):
 
 
 def _meeting_request(content, zoom_urls):
+    if _NOTE.match(content) or _DIRECT_QUERY.match(content):
+        return None
     if content in zoom_urls:
         return content
     links = [link.rstrip(")]）”") for link in _OTHER_LINK.findall(content) if _ZOOM_LINK.match(link)]
@@ -178,6 +179,8 @@ def next_choice(db, event):
 
 def _scoped_input(text, projects):
     """Return an explicit project selector and the content it refers to."""
+    if _NOTE.match(text) or _DIRECT_QUERY.match(text):
+        return None, text
     call = re.search(r"(?:放进|归入|归到|归档到)\s*(.+?)[。；，\s]*(?=https://)", text) if "代听" in text else None
     if call:
         return call[1].strip(), text
@@ -313,8 +316,8 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
         return "当前私聊尚未启用群聊绑定。"
     # Preserve literal notes, file uploads and the current numbered selection across side questions.
     if (guidance and not selection and not event.get("pdf") and not event.get("thread_project")
-            and content not in zoom_urls and not _HISTORY_QUERY.fullmatch(content)
-            and not _THREAD_MINUTES.fullmatch(content) and not (pending and _matches(projects, target))):
+            and content not in zoom_urls and not _NOTE.match(content) and not _DIRECT_QUERY.match(content)
+            and not _HISTORY_QUERY.fullmatch(content) and not _THREAD_MINUTES.fullmatch(content)):
         advice = guidance.reply(content, scoped=scope is not None)
         if advice:
             return advice
@@ -398,7 +401,8 @@ def _use(db, project, content, event_id, zoom_urls, *, pending_id=None, received
     upload = None
     if workspace_import and workspace_import.download_pdf:
         upload = db.execute("SELECT filename FROM project_uploads WHERE event_id=?", (event_id,)).fetchone()
-    if workspace_import and (upload or content.startswith("刷新材料") or _OTHER_LINK.search(content)):
+    link = not (_NOTE.match(content) or _DIRECT_QUERY.match(content)) and _OTHER_LINK.search(content)
+    if workspace_import and (upload or content.startswith("刷新材料") or link):
         try:
             if upload:
                 source = "seatalk-pdf:" + hashlib.sha256(_key(upload["filename"]).encode()).hexdigest()
@@ -424,7 +428,7 @@ def _use(db, project, content, event_id, zoom_urls, *, pending_id=None, received
             })
             return f"正在核对「{name}」的项目材料。"
         return _material_counts(db, project["id"], name, workspace=workspace_import is not None)
-    kind = "link" if _OTHER_LINK.search(content) else "note"
+    kind = "link" if link else "note"
     db.execute(
         "INSERT INTO project_materials VALUES (?, ?, ?, ?, ?)",
         (event_id, project["id"], kind, content, received_at),
