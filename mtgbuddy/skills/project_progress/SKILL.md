@@ -5,6 +5,8 @@ description: Read authorized materials and answer project questions with quotes 
 
 # Project progress
 
+When private intent classification is enabled, pass the validated section and verbatim search term to the tracker. Resolve project ownership locally. Keep the selected query attached to its original event across a project choice. Never reparse the result as a command. Preserve quoted evidence in its original language. Continuous intake selects a destination for materials only and does not authorize meeting dispatch.
+
 Index finalized meetings before the single private delivery. Pass project status and conflicts to the meeting renderer. Suppress the separate archive digest for meetings, including failed interpretations and retries. Continue acknowledging private notes and manual imports independently.
 
 Use the owner-confirmed project ID to select meeting notes, private notes and explicitly linked materials. Save extracted text with its source title, location and any author or timestamp supplied by the provider. Report materials still awaiting a read or whose read failed.

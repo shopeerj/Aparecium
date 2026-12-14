@@ -6,6 +6,7 @@ import re
 import sqlite3
 import stat
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from threading import Lock
@@ -160,6 +161,7 @@ class TeamPilot(SeaTalkSmoke):
         self.state_dir = state_dir
         self.codex_executable = codex_executable
         self.member_model = model
+        self.private_intent = owner_options.get("private_intent", False)
         self.member_pdf_uploads = owner_options.get("pdf_uploads")
         self.members_lock = Lock()
         self.pilots = {owner: self.primary}
@@ -199,6 +201,7 @@ class TeamPilot(SeaTalkSmoke):
             db.execute("INSERT OR IGNORE INTO seatalk_owner VALUES (?, ?)", (self.config.app_id, employee))
         return ProjectPilot(inbox, directory, member_config, self.codex_executable, client=self.client,
                             model=self.member_model, pdf_uploads=self.member_pdf_uploads,
+                            private_intent=self.private_intent,
                             recall=self.team_recall if self.team_credit else recall,
                             recall_approval=recall_approval, team_credit=self.team_credit)
 
@@ -257,6 +260,30 @@ class TeamPilot(SeaTalkSmoke):
 
     def receive_group_event(self, kind, timestamp, event):
         return self.primary.receive_group_event(kind, timestamp, event)
+
+    def run_workers(self, stop, wake):
+        """Bound parallelism across owners, serialize state transitions within each owner."""
+        running = {}
+
+        def advance(pilot):
+            for _ in range(8):
+                if stop.is_set() or not pilot.step():
+                    return
+            wake.set()
+
+        with ThreadPoolExecutor(2, "notes") as notes, ThreadPoolExecutor(4, "private") as private:
+            while not stop.is_set():
+                wake.wait(0.25)
+                wake.clear()
+                with self.members_lock:
+                    pilots = tuple(self.pilots.values())
+                for pilot in pilots:
+                    if pilot in running:
+                        if not running[pilot].done():
+                            continue
+                        running.pop(pilot).result()
+                    pilot.workflow.notes_pool = notes
+                    running[pilot] = private.submit(advance, pilot)
 
     def step(self):
         with self.members_lock:

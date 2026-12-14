@@ -126,7 +126,7 @@ def replay_project(path):
                expected="duplicate")
         proposal = chat(port, "before-conflict", "Atlas 最新进展？")
         check("已确认" in proposal and _FIRST in proposal and "备选建议" in proposal, "a proposal displaced the current plan")
-        chat(port, "second-invite", f"帮我代听这场发布准备会，会后放进 Atlas。 {ZOOM_URL}")
+        chat(port, "second-invite", f"Atlas 支付灰度：{ZOOM_URL}")
         check(len(workflow.services.receipts("dispatch")) == 2, "the explicitly scoped second invitation did not dispatch")
         notice = close(port, "样例会议二")
         check("出现不同口径" in notice and "项目归档" not in notice,

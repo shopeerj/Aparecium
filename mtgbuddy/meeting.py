@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import time
@@ -5,7 +6,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
-from . import team_skills
+from . import invitations, private_intent, team_skills
 from .private_guidance import Advice, PrivateGuidance
 from .recall import RecallApproval, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
@@ -20,6 +21,11 @@ from .webhooks import AUTO_RECORDING_CHECK_FAILED, EMPTY_TRANSCRIPT
 
 
 PRIVATE_GUIDE_TITLE = "Aparecium 使用指南"
+
+
+class _NotesPending(Exception):
+    """Yield this user's worker while a bounded background task computes a draft."""
+
 
 PRIVATE_SHORTCUTS = {
     "会议状态": "/会议 状态", "查看纪要": "/会议 纪要", "停止代听": "/会议 退会",
@@ -54,13 +60,17 @@ def note_job_key(stage, meeting, step):
 
 class MeetingWorkflow:
     def __init__(self, store: Store, services, binding: Binding, notes=None, *, projects=False, project_research=None,
-                 project_tracker=None, workspace_import=None, thread_sync=None, group_sync=None, show_meeting_help=False):
+                 project_tracker=None, workspace_import=None, thread_sync=None, group_sync=None, show_meeting_help=False,
+                 intent_model=None):
         self.store = store
         self.services = services
         self.binding = binding
         self.notes = notes if notes is not None else FixtureNotes()
         self.project_research = project_research
         self.project_tracker = project_tracker
+        self.intent_model = intent_model
+        self.notes_pool = None
+        self.notes_pending = None
         self.workspace_import = workspace_import
         self.thread_sync = thread_sync
         self.group_sync = group_sync
@@ -110,6 +120,9 @@ class MeetingWorkflow:
         ])
 
     def step(self) -> bool:
+        if private_intent.process(self):
+            return True
+        computing = self.notes_pending is not None and not self.notes_pending[1].done()
         with self.store.connect(write=True) as db:
             job = db.execute(
                 """SELECT * FROM jobs WHERE state='queued'
@@ -117,14 +130,15 @@ class MeetingWorkflow:
                    AND (? OR kind!='project_file_index')
                    AND (? OR kind!='project_answer')
                    AND (? OR kind!='project_index')
-                   AND kind NOT IN ('project_thread_refresh','project_thread_minutes')
+                   AND (NOT ? OR kind NOT IN ('generate','review'))
+                   AND kind NOT IN ('project_thread_refresh','project_thread_minutes','private_intent')
                    ORDER BY CASE WHEN kind IN ('seatalk','recall') THEN 0
                                  WHEN kind='project_file_index' THEN 2
                                  WHEN kind IN ('project_read','project_index') THEN 3
                                  WHEN kind='project_answer' THEN 4 ELSE 1 END, id LIMIT 1""",
                 (self.project_research is not None or self.workspace_import is not None, self.workspace_import is not None,
                  self.project_research is not None or self.project_tracker is not None,
-                 self.project_tracker is not None),
+                 self.project_tracker is not None, computing),
             ).fetchone()
             if not job:
                 return False
@@ -142,7 +156,14 @@ class MeetingWorkflow:
                 "project_index": self._project_job,
             }
             started = time.monotonic_ns()
-            state = handlers[job["kind"]](db, job, json.loads(job["payload"])) or "done"
+            try:
+                state = handlers[job["kind"]](db, job, json.loads(job["payload"])) or "done"
+            except _NotesPending:
+                # The durable job stays queued. Re-check permission, revision and
+                # transcript on resume, including after a process restart.
+                return True
+            if job["kind"] in ("generate", "review"):
+                self.notes_pending = None
             duration_ms = (time.monotonic_ns() - started) // 1_000_000
             db.execute(
                 "UPDATE jobs SET state=?, duration_ms=? WHERE id=?", (state, duration_ms, job["id"])
@@ -217,6 +238,7 @@ class MeetingWorkflow:
         if card_title:
             payload["card_title"] = card_title
         enqueue(db, f"reply:{job['job_key']}", "send", meeting_id, payload)
+        invitations.bind_offer(db, f"reply:{job['job_key']}")
 
     def _advise(self, db, job, event, advice):
         trace(db, None, "private_guidance", "pass", advice.intent, cost=0)
@@ -228,6 +250,14 @@ class MeetingWorkflow:
             or (event["sender"], event["chat"]) != (self.binding.sender, self.binding.chat)
         ):
             trace(db, None, "seatalk_binding", "fail", "unbound_sender_or_chat")
+            return
+        ticket = invitations.take_choice(db, self.binding)
+        confirmation = invitations.take_confirmation(db, self.binding, event["text"].strip())
+        if confirmation is not None:
+            if isinstance(confirmation, str):
+                self._reply(db, job, event, confirmation)
+            else:
+                self._accept_meeting(db, job, event, confirmation["url"], project_id=confirmation["project_id"])
             return
         if upload := event.get("pdf"):
             if not self.workspace_import or not self.workspace_import.download_pdf:
@@ -243,6 +273,9 @@ class MeetingWorkflow:
             self._accept_meeting(db, job, event, command)
             return
         if command in ("/help", "/会议", "/会议 帮助"):
+            if self.intent_model and private_intent.language(db, event) == "en":
+                self._reply(db, job, event, private_intent.english_guide(self), card_title="Aparecium guide")
+                return
             self._reply(db, job, event, self.guide, card_title=PRIVATE_GUIDE_TITLE)
             return
         if self.team_views and command.startswith("/") and not upload:
@@ -273,12 +306,15 @@ class MeetingWorkflow:
         )
         if not match or ((match[3] or match[4]) and match[1] != "纪要"):
             if project_progress in self.skills and not command.startswith("/"):
+                if private_intent.intercept(self, db, job, event):
+                    return
                 result = route_project(db, event, command, self.binding.zoom_urls,
                                        check_meeting=self._meeting_target,
                                        research_enabled=self.project_research is not None,
                                        tracking_enabled=self.project_tracker is not None,
                                        workspace_import=self.workspace_import, thread_sync=self.thread_sync,
-                                       group_sync=self.group_sync, guidance=self.guidance)
+                                       group_sync=self.group_sync, guidance=self.guidance, ticket=ticket,
+                                       dispatch_policy=invitations.policy(self.binding))
                 if isinstance(result, Advice):
                     self._advise(db, job, event, result)
                     return
@@ -374,10 +410,13 @@ class MeetingWorkflow:
                     text = self.project_tracker.index_note(db, payload["event_id"], self.binding.sender)
             else:
                 scope = (db, payload["project_id"], payload["question"], self.binding.sender)
-                if self.project_tracker:
+                if payload.get("plan") and (not self.project_tracker or not self.intent_model):
+                    text = "This query has expired. /help · 请重新提问。"
+                elif self.project_tracker:
                     text = self.project_tracker.answer(*scope, workspace=self.workspace_import is not None,
                                                        thread_id=self.thread_sync.thread_id if self.thread_sync else None,
-                                                       group_id=self.group_sync.group_id if self.group_sync else None)
+                                                       group_id=self.group_sync.group_id if self.group_sync else None,
+                                                       plan=payload.get("plan"))
                 else:
                     text = self.project_research.answer(*scope)
         except PermissionError:
@@ -496,7 +535,8 @@ class MeetingWorkflow:
             trace(db, meeting_id, "project_selection", "pass", "project_confirmed")
         heading = "已收到样例会议" if self.binding.sample_capture else "已收到这场会议的邀请"
         self._reply(db, job, event, f"**{heading}**\n\n{detail}", meeting_id)
-        enqueue(db, f"dispatch:{meeting_id}", "dispatch", meeting_id)
+        enqueue(db, f"dispatch:{meeting_id}", "dispatch", meeting_id,
+                {"verified_request": team_dispatch_id(self._meeting(db, meeting_id))})
         return True
 
     def _receipt(self, db, job, kind, payload):
@@ -524,11 +564,18 @@ class MeetingWorkflow:
         approval = self.binding.recall_approval
         credit = self.binding.team_credit
         identifier = approval_id["approval_id"] if approval_id else None
-        if (identifier or approval or credit) and self.services.lookup(job["job_key"]) is None:
-            valid = (approval and identifier == approval.id and approval.allows(meeting["zoom_url"]))
+        if self.services.lookup(job["job_key"]) is None:
+            valid = (payload.get("verified_request") == team_dispatch_id(meeting)
+                     and meeting["sender"] == self.binding.sender and meeting["chat"] == self.binding.chat
+                     and (not meeting["project_id"] or db.execute(
+                         "SELECT 1 FROM projects WHERE id=? AND owner=?", (meeting["project_id"], self.binding.sender),
+                     ).fetchone()))
             if credit:
-                valid = (identifier == team_dispatch_id(meeting) and meeting["project_id"]
-                         and meeting["sender"] == self.binding.sender and meeting["chat"] == self.binding.chat)
+                valid = valid and identifier == team_dispatch_id(meeting) and meeting["project_id"]
+            elif identifier or approval:
+                valid = valid and approval and identifier == approval.id and approval.allows(meeting["zoom_url"])
+            else:
+                valid = valid and meeting["zoom_url"] in self.binding.zoom_urls
             if not valid:
                 if self.services.dispatch_attempted(job["job_key"]):
                     db.execute("UPDATE meetings SET problem='dispatch_unknown' WHERE id=?", (meeting["id"],))
@@ -705,6 +752,15 @@ class MeetingWorkflow:
         trace(db, meeting["id"], "note_reissue", "pass", "reprocessed_flagged_note_from_final_transcript")
         self._advance(db, meeting["id"])
 
+    def _notes_call(self, job, method, *args):
+        if self.notes_pool is None:
+            return method(*args)
+        signature = (job["id"], hashlib.sha256(encode(args).encode()).digest())
+        if self.notes_pending is None or self.notes_pending[0] != signature:
+            self.notes_pending = signature, self.notes_pool.submit(method, *args)
+            raise _NotesPending
+        return self.notes_pending[1].result()
+
     def _generate(self, db, job, payload):
         meeting, state = self._prepare_model(db, job)
         if state:
@@ -712,7 +768,7 @@ class MeetingWorkflow:
         transcript = self._transcript(db, meeting)
         segments = self.store.load(transcript["artifact"])["segments"]
         try:
-            raw = self.notes.generate(segments, json.loads(meeting["feedback"] or "[]"))
+            raw = self._notes_call(job, self.notes.generate, segments, json.loads(meeting["feedback"] or "[]"))
             draft, changes, issues = prepare_draft(raw, segments)
         except TimeoutError:
             self._model_blocked(db, job)
@@ -747,7 +803,7 @@ class MeetingWorkflow:
         candidate = self.store.load(meeting["candidate"])
         draft = {"title": candidate.get("title", ""), "items": candidate["items"]}
         try:
-            issues = [*candidate.get("evidence_issues", []), *self.notes.review(segments, draft)]
+            issues = [*candidate.get("evidence_issues", []), *self._notes_call(job, self.notes.review, segments, draft)]
         except TimeoutError:
             self._model_blocked(db, job)
             return "blocked"

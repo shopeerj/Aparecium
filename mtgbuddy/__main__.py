@@ -63,6 +63,8 @@ def run(resources):
     pilot.add_argument("--keychain-helper", type=Path, default=Path(".local/bin/mtgbuddy-seatalk-keychain"),
                        help="Path to the native macOS Keychain helper")
     pilot.add_argument("--codex-executable", type=Path, help="Absolute Codex CLI path for login services")
+    pilot.add_argument("--private-intent", action="store_true",
+                       help="Use workspace Codex for redacted private language and intent classification")
     pilot.add_argument("--private-users", type=Path, metavar="EMPLOYEE_LIST",
                        help="Local JSON list of employee emails or codes allowed to use private chat")
     pilot.add_argument("--sample-meetings", action="store_true", help="Accept the two known sample transcripts in this directory")
@@ -294,7 +296,8 @@ def run(resources):
                                  executable, private_users=private_users, sample_meetings=args.sample_meetings,
                                  workspace_reader=google, pdf_uploads=args.pdf_uploads, thread_link=args.thread_sync,
                                  thread_read=args.thread_read, thread_route=route, group_profile=group_profile,
-                                 recall=recall, recall_approval=approval, team_credit=credit)
+                                 recall=recall, recall_approval=approval, team_credit=credit,
+                                 private_intent=args.private_intent)
         except (OSError, ValueError, sqlite3.Error, SeaTalkError) as error:
             parser.error(str(error))
         if args.websocket:

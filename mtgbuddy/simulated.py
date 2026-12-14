@@ -9,6 +9,9 @@ from .storage import encode
 class SimulatedServices:
     """Durable local receipts stand in for provider side effects."""
 
+    def dispatch_attempted(self, key):
+        return self.lookup(key) is not None
+
     def __init__(self, path: Path, *, lose_receipt_for=()):
         self.path = path
         self.lose_receipt_for = set(lose_receipt_for)

@@ -53,7 +53,8 @@ class ProjectReplies:
 class ProjectPilot(SeaTalkSmoke):
     def __init__(self, inbox_path, state_dir, config, codex_executable, *, sample_meetings=False,
                  client=None, model=None, workspace_reader=None, pdf_uploads=None, thread_link=None, thread_read=False,
-                 thread_route=None, group_profile=None, recall=None, recall_approval=None, team_credit=None):
+                 thread_route=None, group_profile=None, recall=None, recall_approval=None, team_credit=None,
+                 private_intent=False):
         if ((recall_approval is not None) + (team_credit is not None) != int(recall is not None)
                 or (recall and sample_meetings)):
             raise ValueError("real Recall requires one dispatch policy and no sample meetings")
@@ -98,6 +99,7 @@ class ProjectPilot(SeaTalkSmoke):
             tracker.model if not sample_meetings else None,
             projects=True, project_tracker=tracker, workspace_import=workspace, thread_sync=self.thread_sync,
             group_sync=self.group_sync, show_meeting_help=not sample_meetings,
+            intent_model=tracker.model if private_intent else None,
         )
         self.recall_poller = RecallPoller(self.workflow, receipts, recall, shop_agent_recording=True) if recall else None
 

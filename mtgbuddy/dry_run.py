@@ -16,7 +16,7 @@ BINDING = Binding("rj-fixture", "rj-private-fixture", frozenset({ZOOM_URL}))
 
 
 def workflow_for(path: Path, *, lost_receipts=(), automatic_notes=False, projects=False,
-                 material_reader=None, project_model=None, tracking_model=None, workspace_reader=None):
+                 material_reader=None, project_model=None, tracking_model=None, workspace_reader=None, intent_model=None):
     path.mkdir(parents=True, exist_ok=True)
     store = Store(path / "workflow.sqlite3", automatic_notes=automatic_notes)
     research = ProjectResearch(store, material_reader, project_model) if material_reader and project_model else None
@@ -26,6 +26,7 @@ def workflow_for(path: Path, *, lost_receipts=(), automatic_notes=False, project
         store,
         SimulatedServices(path / "provider.sqlite3", lose_receipt_for=lost_receipts),
         BINDING, projects=projects, project_research=research, project_tracker=tracker, workspace_import=workspace,
+        intent_model=intent_model,
     )
 
 

@@ -176,8 +176,9 @@ class ProjectTracker:
         content = _OTHER_LINK.sub(lambda m: "[Zoom 链接]" if _ZOOM_LINK.match(m[0]) else m[0], row["content"])
         evidence = {"1": {"title": "私聊备注", "kind": "note", "speaker": self.owner_label,
                           "at": row["received_at"], "anchor": "", "offset": 0, "text": _text(content)}}
+        english = bool(re.match(r"(?:note[:：]|don['’]t join,|(?:just )?save this as a note\b)", content, re.I))
         return self._index(db, row["project_id"], row["name"], f"note:{event_id}", 1, evidence, "reviewed",
-                           accepted="已记录这条备注。")
+                           accepted="Note saved." if english else "已记录这条备注。", english=english)
 
     def index_meeting(self, db, meeting, version, owner):
         project = self._project(db, meeting["project_id"], owner)
@@ -227,7 +228,7 @@ class ProjectTracker:
         return sorted(result, key=_order)
 
     def _index(self, db, project_id, name, source_key, version, evidence, quality, *, accepted, meeting_id=None,
-               fingerprint=None):
+               fingerprint=None, english=False):
         if db.execute(
             "SELECT 1 FROM project_sources WHERE project_id=? AND source_key=? AND version=?",
             (project_id, source_key, version),
@@ -251,8 +252,10 @@ class ProjectTracker:
         )
         trace(db, meeting_id, "project_index", outcome, reason, model=self.model.model,
               cost=getattr(self.model, "cost", None))
-        heading = f"**{detail_text(name)}｜项目归档**"
+        heading = f"**{detail_text(name)}｜{'Project archive' if english else '项目归档'}**"
         if state == "failed":
+            if english:
+                return f"{heading}\n\nNote saved. I couldn't update project progress yet."
             return None if meeting_id is not None else f"{heading}\n\n原文已保留，暂时无法整理到项目进展。"
         earlier = _decisions(prior)
         if fingerprint is not None:
@@ -263,19 +266,22 @@ class ProjectTracker:
         for topic, (decision, positions) in current.items():
             old_decision, old_positions = earlier.get(topic, (None, []))
             if _conflict(positions) and _positions_key(positions) != _positions_key(old_positions):
-                lines.append(f"「{detail_text(topic)}」出现不同口径，最终结论待确认。")
+                lines.append(f"Conflicting sources for {detail_text(topic)}. Confirmation needed." if english
+                             else f"「{detail_text(topic)}」出现不同口径，最终结论待确认。")
                 trace(db, meeting_id, "project_decision", "warn", "unresolved_incompatible_positions")
             elif decision and decision != old_decision:
                 lines.append(detail_text(decision["text"]))
                 if decision["kind"] == "confirmation":
-                    lines.append(f"依据 {self.owner_label} 的确认记录。原安排保留在项目历史。")
+                    lines.append("Earlier decisions are available in the project history." if english
+                                 else f"依据 {self.owner_label} 的确认记录。原安排保留在项目历史。")
                 trace(db, meeting_id, "project_decision", "pass",
                       "explicit_owner_confirmation" if decision["kind"] == "confirmation" else "source_decision")
         if meeting_id is not None:
             return None
         for statement in statements:
             if statement["kind"] in ("risk", "proposal", "task_update"):
-                lines.append(f"{_KIND_LABEL[statement['kind']]}　{detail_text(_display(statement))}")
+                label = statement["kind"].replace("_", " ").title() if english else _KIND_LABEL[statement["kind"]]
+                lines.append(f"{label}　{detail_text(_display(statement))}")
         return "\n\n".join(lines)
 
     def project_view(self, db, project_id, owner, sections):
@@ -291,8 +297,10 @@ class ProjectTracker:
         }
         return "\n\n".join(f"**{SECTION_TITLES[key]}**\n{render[key]()}" for key in sections)
 
-    def answer(self, db, project_id, question, owner, *, workspace=False, thread_id=None, group_id=None):
+    def answer(self, db, project_id, question, owner, *, workspace=False, thread_id=None, group_id=None, plan=None):
         project = self._project(db, project_id, owner)
+        section = plan["section"] if plan else None
+        en = bool(plan and plan["locale"] == "en")
         records = self._statements(db, project_id)
         failed = db.execute(
             """SELECT COUNT(*) FROM project_sources AS s WHERE s.project_id=? AND s.state='failed'
@@ -300,13 +308,13 @@ class ProjectTracker:
                AND s.version=(SELECT MAX(v.version) FROM project_sources AS v WHERE
                               v.project_id=s.project_id AND v.source_key=s.source_key)""", (project_id,),
         ).fetchone()[0]
-        heading = f"**{detail_text(project['name'])}｜项目进展**"
+        heading = f"**{detail_text(project['name'])}｜{'Project update' if en else '项目进展'}**"
         workspace_scope = ""
         if workspace:
             files = sum(row["fingerprint"] is not None for row in _available_sources(db, project_id))
             total, tried, failures = workspace_counts(db, project_id)
             workspace_scope = f"可用文件 {files} 份，待处理 {total - tried} 份，最近一次读取或整理失败 {failures} 份。"
-        if "原话" in question or "原文" in question:
+        if (section in ("quote", "historical_quote") if plan else "原话" in question or "原文" in question):
             thread = db.execute(
                 """SELECT binding_key FROM project_thread_binding WHERE owner=? AND project_id=? AND thread_id=?
                    AND state IN ('active', 'paused')""", (owner, project_id, thread_id),
@@ -315,21 +323,41 @@ class ProjectTracker:
                 """SELECT binding_key FROM project_group_binding WHERE owner=? AND project_id=? AND group_id=?
                    AND state IN ('active','paused')""", (owner, project_id, group_id),
             ).fetchone() if group_id else None
-            history = (workspace or bool(thread) or bool(group)) and "历史原文" in question
+            history = (workspace or bool(thread) or bool(group)) and (
+                section == "historical_quote" if plan else "历史原文" in question)
             prefixes = tuple(f"seatalk-{kind}:{binding['binding_key']}:" for kind, binding
                              in (("thread", thread), ("group", group)) if binding is not None)
             entries = _material_quotes(db, project_id, history=history, workspace=workspace, chat_prefixes=prefixes)
             matches = entries if history else [*(item for item in records if item["origin"]["kind"] in ("meeting", "note")),
                                                *entries]
             label = "历史原文" if history else "原文"
-            return f"**{detail_text(project['name'])}｜{label}**\n\n" + _quote_answer(matches, question)
+            if en:
+                label = "Earlier sources" if history else "Source quotes"
+            return f"**{detail_text(project['name'])}｜{label}**\n\n" + _quote_answer(
+                matches, question, term=plan["term"] if plan else None, en=en)
         if not records:
+            if en:
+                return heading + "\n\nNo verified project evidence yet." + (f" Pending sources · {failed}" if failed else "")
             suffix = f" 有 {failed} 份材料待整理。" if failed else ""
             return f"{heading}\n\n目前没有可核对的项目进展。{suffix}" + (f"\n\n{workspace_scope}" if workspace else "")
-        if _HISTORY_QUERY.fullmatch(question):
+        if plan and en:
+            lines = [heading]
+            if section == "history":
+                return heading + "\n\n**Previous decisions**\n" + _history(records, en=True)
+            if section in ("progress", "progress_tasks"):
+                lines.extend(_progress(records, en=True))
+            if section in ("tasks", "progress_tasks"):
+                lines.append("**Open tasks**\n" + _tasks(records, en=True))
+            if failed:
+                lines.append(f"Sources awaiting review · {failed}")
+            return "\n\n".join(lines)
+        if (section == "history" if plan else _HISTORY_QUERY.fullmatch(question)):
             return f"**{detail_text(project['name'])}｜历史安排**\n\n" + _history(records)
         find_tasks = bool(re.search(r"待办|负责人|谁负责", question))
         find_progress = ("进展" in question or "上线" in question or "变化" in question or not find_tasks)
+        if plan:
+            find_tasks = section in ("tasks", "progress_tasks")
+            find_progress = section in ("progress", "progress_tasks")
         lines = [heading]
         if find_progress:
             lines.extend(_progress(records))
@@ -463,31 +491,34 @@ def _display(record):
     return record["quote"] if record["kind"] in ("proposal", "risk") else record["text"]
 
 
-def _history(records):
+def _history(records, *, en=False):
     current = [decision for decision, _ in _decisions(records).values() if decision]
     earlier = [item for item in records if item["kind"] in ("decision", "confirmation") and item not in current]
     if not earlier:
-        return "当前材料中没有被后续决定取代的已确认安排。"
+        return "No superseded decisions found." if en else "当前材料中没有被后续决定取代的已确认安排。"
     return "\n\n".join(f"- {detail_text(item['text'])}\n{_citation(item)}" for item in reversed(earlier))
 
 
-def _decision_lines(decisions):
+def _decision_lines(decisions, *, en=False):
     lines = []
+    pending = " · Unresolved" if en else "待确认"
+    previous = "Previously confirmed" if en else "此前确认的安排"
+    confirmed = "Confirmed" if en else "已确认"
     for topic, (decision, positions) in decisions.items():
         if _conflict(positions):
-            lines.append(f"**{detail_text(topic)}待确认**\n" + "\n".join(_citation(item) for item in positions))
+            lines.append(f"**{detail_text(topic)}{pending}**\n" + "\n".join(_citation(item) for item in positions))
             if decision and decision not in positions:
-                lines.append(f"**此前确认的安排**　{detail_text(decision['text'])}\n{_citation(decision)}")
+                lines.append(f"**{previous}**　{detail_text(decision['text'])}\n{_citation(decision)}")
         elif decision:
-            lines.append(f"**已确认**　{detail_text(decision['text'])}\n{_citation(decision)}")
+            lines.append(f"**{confirmed}**　{detail_text(decision['text'])}\n{_citation(decision)}")
         elif positions:
-            lines.append(f"**{detail_text(topic)}待确认**\n" + "\n".join(_citation(item) for item in positions))
+            lines.append(f"**{detail_text(topic)}{pending}**\n" + "\n".join(_citation(item) for item in positions))
     return lines
 
 
-def _progress(records):
+def _progress(records, *, en=False):
     decisions = _decisions(records)
-    lines = _decision_lines(decisions)
+    lines = _decision_lines(decisions, en=en)
     for record in records:
         if record["kind"] == "proposal":
             decision, _ = decisions.get(record["topic"], (None, []))
@@ -497,11 +528,13 @@ def _progress(records):
                 continue
         if record["kind"] in ("risk", "proposal"):
             heading = "风险记录" if record["kind"] == "risk" else "备选建议"
+            if en:
+                heading = "Risk" if record["kind"] == "risk" else "Proposal"
             lines.append(f"**{heading}**　{detail_text(_display(record))}\n{_citation(record)}")
-    return lines or ["目前没有已确认的项目决定。"]
+    return lines or ["No confirmed project decisions yet." if en else "目前没有已确认的项目决定。"]
 
 
-def _tasks(records):
+def _tasks(records, *, en=False):
     grouped = defaultdict(list)
     for item in records:
         if item["kind"] in ("task", "task_update"):
@@ -517,14 +550,20 @@ def _tasks(records):
         dated = next((item for item in reversed(items) if item["due"]), None)
         owner = detail_text(assigned["owner"]) if assigned else "负责人待确认"
         due = detail_text(dated["due"]) if dated else "截止时间待确认"
+        if en:
+            owner = owner if assigned else "Owner unspecified"
+            due = due if dated else "No deadline stated"
+            status = {"待执行": "Open", "进行中": "In progress", "受阻": "Blocked"}.get(status, "Unconfirmed")
         details = f"\n  {detail_text(latest['text'])}" if latest["text"] != topic else ""
         citations = list(dict.fromkeys(_citation(item) for item in (assigned, dated, status_item, latest) if item))
         lines.append(f"- **{detail_text(topic)}** · {owner} · {due} · {status}{details}\n" + "\n".join(citations))
-    return "\n".join(lines) or "已归档材料中暂无未完成的待办。"
+    return "\n".join(lines) or ("No open tasks found in the available records." if en else "已归档材料中暂无未完成的待办。")
 
 
-def _quote_answer(records, question):
+def _quote_answer(records, question, *, term=None, en=False):
     query = re.sub(r"查看历史原文|查看原文|查原文|看看|原话是什么|的原话|原话|[，。？?!：:]", "", question).strip()
+    if term is not None:
+        query = term
     lines = []
     for item in records:
         if query and all(query not in item[field] for field in ("topic", "quote", "text")):
@@ -537,5 +576,6 @@ def _quote_answer(records, question):
         if citation not in lines:
             lines.append(citation)
             if len(lines) == 7:
-                return "\n".join(lines[:6]) + "\n\n还有匹配内容，可以加上更具体的关键词。"
-    return "\n".join(lines) or "当前材料中未找到对应原话。"
+                return "\n".join(lines[:6]) + ("\n\nMore matches available. Try a narrower keyword."
+                                               if en else "\n\n还有匹配内容，可以加上更具体的关键词。")
+    return "\n".join(lines) or ("No matching quotes found." if en else "当前材料中未找到对应原话。")

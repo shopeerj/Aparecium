@@ -11,6 +11,10 @@ def guide_section(*, projects, resident, shared=False):
                   "有密码时请发含密码的完整邀请。代听使用团队共享额度。")
     elif resident:
         invite = "每场需先登记代听授权。支持 Zoom 参会链接和个人会议室链接。有密码时，请用含密码的完整邀请登记。" + invite
+    if projects and not shared:
+        invite += "单独发送链接，或写完整项目名和链接。"
+    if projects:
+        invite += "附说明时不会直接入会。仅需收藏请写「备注：链接」。"
     archive = "并归入所选项目" if projects else ""
     return (
         "会议代听与纪要",
