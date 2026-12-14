@@ -1,0 +1,730 @@
+import json
+import re
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+from .recall import RecallApproval
+from .skills import meeting_notes, project_progress
+from .skills.project_progress import thread_minutes
+from .skills.meeting_notes import FixtureNotes, detail_text, normalize_draft, pages, private_text, redact, validate_draft
+from .skills.project_progress import SelectedMeeting, route as route_project
+from .skills.project_progress.groups import GUIDE_SECTION as GROUP_GUIDE
+from .skills.project_progress.threads import GUIDE_SECTION as THREAD_GUIDE
+from .storage import Store, encode, enqueue, now, trace
+from .webhooks import AUTO_RECORDING_CHECK_FAILED, EMPTY_TRANSCRIPT
+
+
+PRIVATE_GUIDE_TITLE = "Aparecium 使用指南"
+
+PRIVATE_SHORTCUTS = {
+    "会议状态": "/会议 状态", "查看纪要": "/会议 纪要", "停止代听": "/会议 退会",
+    "授权纪要": "/会议 授权纪要", "重试纪要": "/会议 重试纪要", "重新生成纪要": "/会议 重试纪要",
+}
+
+
+@dataclass(frozen=True)
+class Binding:
+    sender: str
+    chat: str
+    zoom_urls: frozenset[str]
+    single_meeting: bool = False
+    automatic_recording: bool = False
+    host_approval: bool = False
+    shop_agent_recording: bool = False
+    automatic_note_delivery: bool = False
+    sample_capture: bool = False
+    recall_approval: Optional[RecallApproval] = None
+
+
+def number(meeting_id: int) -> str:
+    return f"M{meeting_id:04d}"
+
+
+def note_job_key(stage, meeting, step):
+    revision = meeting["note_revision"]
+    scope = str(meeting["id"]) if revision == 1 else f"{meeting['id']}:revision-{revision}"
+    return f"{stage}:{scope}:{step}"
+
+
+class MeetingWorkflow:
+    def __init__(self, store: Store, services, binding: Binding, notes=None, *, projects=False, project_research=None,
+                 project_tracker=None, workspace_import=None, thread_sync=None, group_sync=None, show_meeting_help=False):
+        self.store = store
+        self.services = services
+        self.binding = binding
+        self.notes = notes if notes is not None else FixtureNotes()
+        self.project_research = project_research
+        self.project_tracker = project_tracker
+        self.workspace_import = workspace_import
+        self.thread_sync = thread_sync
+        self.group_sync = group_sync
+        self.skills = (meeting_notes, project_progress) if projects else (meeting_notes,)
+        sections = []
+        if not binding.sample_capture and (binding.zoom_urls or show_meeting_help):
+            sections.append(meeting_notes.guide_section(projects=projects, resident=show_meeting_help))
+        if projects:
+            sections.append(project_progress.intake_guide(
+                pdf=bool(self.workspace_import and self.workspace_import.download_pdf),
+                workspace=bool(self.workspace_import and self.workspace_import.reader), samples=binding.sample_capture,
+            ))
+        if self.project_research or self.project_tracker:
+            sections.append(project_progress.QUERY_GUIDE)
+        if self.thread_sync:
+            title, body = THREAD_GUIDE
+            if self.thread_sync.reader:
+                body += "\n- **补同步**　发「补同步线程」可补读同步范围内可见的消息。"
+            sections.append((title, body))
+        if self.group_sync:
+            sections.append(GROUP_GUIDE)
+        self.guide = "\n\n".join([
+            f"**{PRIVATE_GUIDE_TITLE}**", *(f"**{title}**\n{body}" for title, body in sections),
+            "发送「/help」可以再次查看完整指南。",
+        ])
+
+    def step(self) -> bool:
+        with self.store.connect(write=True) as db:
+            job = db.execute(
+                """SELECT * FROM jobs WHERE state='queued'
+                   AND (? OR kind!='project_read')
+                   AND (? OR kind!='project_file_index')
+                   AND (? OR kind!='project_answer')
+                   AND (? OR kind!='project_index')
+                   AND kind NOT IN ('project_thread_refresh','project_thread_minutes')
+                   ORDER BY CASE WHEN kind IN ('seatalk','recall') THEN 0
+                                 WHEN kind='project_file_index' THEN 2
+                                 WHEN kind IN ('project_read','project_index') THEN 3
+                                 WHEN kind='project_answer' THEN 4 ELSE 1 END, id LIMIT 1""",
+                (self.project_research is not None or self.workspace_import is not None, self.workspace_import is not None,
+                 self.project_research is not None or self.project_tracker is not None,
+                 self.project_tracker is not None),
+            ).fetchone()
+            if not job:
+                return False
+            handlers = {
+                "seatalk": self._command,
+                "recall": self._recall_event,
+                "dispatch": self._dispatch,
+                "leave": self._leave,
+                "generate": self._generate,
+                "review": self._review,
+                "send": self._send,
+                "project_read": self._project_job,
+                "project_file_index": self._project_job,
+                "project_answer": self._project_job,
+                "project_index": self._project_job,
+            }
+            started = time.monotonic_ns()
+            state = handlers[job["kind"]](db, job, json.loads(job["payload"])) or "done"
+            duration_ms = (time.monotonic_ns() - started) // 1_000_000
+            db.execute(
+                "UPDATE jobs SET state=?, duration_ms=? WHERE id=?", (state, duration_ms, job["id"])
+            )
+        return True
+
+    def drain(self):
+        while self.step():
+            pass
+
+    @staticmethod
+    def _meeting(db, meeting_id):
+        return db.execute("SELECT * FROM meetings WHERE id=?", (meeting_id,)).fetchone()
+
+    @staticmethod
+    def _transcript(db, meeting):
+        return db.execute(
+            "SELECT * FROM transcripts WHERE meeting_id=? AND recording_id=? AND artifact IS NOT NULL",
+            (meeting["id"], meeting["recording_id"]),
+        ).fetchone()
+
+    def _authorized(self, db, meeting):
+        if self.binding.automatic_note_delivery:
+            return True
+        automatic = db.execute(
+            "SELECT value FROM settings WHERE name='automatic_notes'"
+        ).fetchone()[0]
+        return bool(meeting["authorized"] or automatic)
+
+    def _render_notes(self, meeting):
+        note = self.store.load(meeting["notes"])
+        segments = self.store.load(note["transcript"])["segments"]
+        return pages(note, segments=segments, ended_at=note.get("ended_at") or meeting["ended_at"])
+
+    def _queue_note_pages(self, db, meeting, *, replace_queued=False):
+        rendered = self._render_notes(meeting)
+        for index, text in enumerate(rendered, 1):
+            key = note_job_key("notes", meeting, index)
+            payload = {
+                "text": text, "chat": meeting["chat"], "note_page": index,
+                "page_count": len(rendered), "layout_version": 2,
+            }
+            enqueue(db, key, "send", meeting["id"], payload)
+            if replace_queued:
+                db.execute("UPDATE jobs SET payload=? WHERE job_key=? AND state IN ('queued','paused')",
+                           (encode(payload), key))
+
+    def _advance(self, db, meeting_id):
+        meeting = self._meeting(db, meeting_id)
+        if meeting["closed"] or meeting["end_reason"] != "host_ended":
+            return
+        if not meeting["admitted"] or not self._transcript(db, meeting):
+            return
+        if not self._authorized(db, meeting):
+            trace(db, meeting_id, "note_authorization", "warn", "awaiting_grant")
+            return
+        if meeting["notes"]:
+            self._queue_note_pages(db, meeting)
+        elif meeting["candidate"]:
+            enqueue(db, note_job_key("review", meeting, meeting["attempt"]), "review", meeting_id)
+        else:
+            enqueue(db, note_job_key("generate", meeting, meeting["attempt"]), "generate", meeting_id)
+
+    def _reply(self, db, job, event, text, meeting_id=None, *, card_title=None):
+        payload = {"chat": event["chat"], "text": text}
+        if card_title:
+            payload["card_title"] = card_title
+        enqueue(db, f"reply:{job['job_key']}", "send", meeting_id, payload)
+
+    def _command(self, db, job, event):
+        if (
+            event["chat_type"] != "private"
+            or (event["sender"], event["chat"]) != (self.binding.sender, self.binding.chat)
+        ):
+            trace(db, None, "seatalk_binding", "fail", "unbound_sender_or_chat")
+            return
+        if upload := event.get("pdf"):
+            if not self.workspace_import or not self.workspace_import.download_pdf:
+                trace(db, None, "project_material", "warn", "pdf_uploads_disabled")
+                return
+            db.execute("INSERT INTO project_uploads VALUES (?, ?, ?)", (event["id"], upload["filename"], upload["path"]))
+
+        text = event["text"].strip()
+        command = PRIVATE_SHORTCUTS.get(text, text)
+        if project_progress not in self.skills and command in self.binding.zoom_urls:
+            self._accept_meeting(db, job, event, command)
+            return
+        if command in ("/help", "/会议", "/会议 帮助"):
+            self._reply(db, job, event, self.guide, card_title=PRIVATE_GUIDE_TITLE)
+            return
+        if self.thread_sync and self.thread_sync.manages(command):
+            self._reply(db, job, event, self.thread_sync.command(db, command, event["id"]))
+            return
+        if self.group_sync and self.group_sync.manages(command):
+            self._reply(db, job, event, self.group_sync.command(db, command))
+            return
+        if self.binding.automatic_note_delivery and re.match(r"/会议\s+(授权纪要|关闭自动纪要)(?:\s|$)", command):
+            self._reply(db, job, event, "代听完成后，纪要会自动整理并发回这段私聊。")
+            return
+        if command == "/会议 关闭自动纪要":
+            db.execute("UPDATE settings SET value=0 WHERE name='automatic_notes'")
+            trace(db, None, "note_authorization", "pass", "automatic_notes_disabled")
+            self._reply(db, job, event, "已关闭常驻纪要授权。单场授权仍有效。")
+            return
+
+        match = re.fullmatch(
+            r"/会议\s+(状态|纪要|退会|授权纪要|重试纪要)(?:\s+[Mm]?(\d{1,12})(?:\s+(\d{1,9}))?"
+            r"|\s+第\s*(\d{1,9})\s*页)?", command,
+        )
+        if not match or ((match[3] or match[4]) and match[1] != "纪要"):
+            if project_progress in self.skills and not command.startswith("/"):
+                result = route_project(db, event, command, self.binding.zoom_urls,
+                                       research_enabled=self.project_research is not None,
+                                       tracking_enabled=self.project_tracker is not None,
+                                       workspace_import=self.workspace_import, thread_sync=self.thread_sync,
+                                       group_sync=self.group_sync)
+                if isinstance(result, SelectedMeeting):
+                    accepted = self._accept_meeting(db, job, event, result.url, project_id=result.project_id,
+                                                    created_project=result.created_project)
+                    if accepted and result.pending_id is not None:
+                        db.execute("DELETE FROM project_pending WHERE id=?", (result.pending_id,))
+                elif result is not None:
+                    self._reply(db, job, event, result)
+                return
+            self._reply(db, job, event, "请发一条获准的 Zoom 参会链接，或输入 /help 查看用法。")
+            return
+        action, raw_id, legacy_page, page_text = match.groups()
+        if raw_id:
+            meeting = self._meeting(db, int(raw_id))
+        else:
+            meeting = db.execute(
+                "SELECT * FROM meetings WHERE sender=? AND chat=? ORDER BY id DESC LIMIT 1",
+                (event["sender"], event["chat"]),
+            ).fetchone()
+        if not meeting or (meeting["sender"], meeting["chat"]) != (event["sender"], event["chat"]):
+            self._reply(db, job, event, "这段私聊里还找不到对应的会议。")
+            return
+        meeting_id = meeting["id"]
+        if action == "重试纪要":
+            if self.can_reissue_notes(db, meeting):
+                self._reply(db, job, event, "已开始用本场转录重新整理纪要。完成后会发回这里。", meeting_id)
+                self.reissue_notes(db, meeting)
+            else:
+                self._reply(db, job, event, self._status(db, meeting) + "。", meeting_id)
+            return
+        if action == "状态":
+            text = f"**会议状态**\n\n{self._status(db, meeting)}。"
+        elif action == "纪要":
+            if not meeting["notes"] or (not meeting["closed"] and not self._authorized(db, meeting)):
+                text = self._status(db, meeting) + "。"
+            else:
+                rendered = self._render_notes(meeting)
+                page = int(legacy_page or page_text or 1)
+                text = rendered[page - 1] if 1 <= page <= len(rendered) else f"这份纪要共 {len(rendered)} 页。"
+        elif action == "授权纪要":
+            if meeting["closed"]:
+                text = self._status(db, meeting) + "。"
+            else:
+                db.execute("UPDATE meetings SET authorized=1 WHERE id=?", (meeting_id,))
+                trace(db, meeting_id, "note_authorization", "pass", "per_meeting_grant")
+                text = "已允许生成这场会议的纪要。"
+        else:
+            if meeting["closed"] or meeting["end_reason"] == "host_ended":
+                text = "当前没有正在代听的会议。"
+            else:
+                self._close(db, meeting_id, "user_left")
+                if meeting["bot_id"]:
+                    enqueue(db, f"leave:{meeting_id}", "leave", meeting_id)
+                    text = "已请求退出这场会议，并停止整理纪要。"
+                else:
+                    text = "已取消这场会议的代听。"
+        self._reply(db, job, event, text, meeting_id)
+        if action == "授权纪要":
+            self._advance(db, meeting_id)
+
+    def _project_job(self, db, job, payload):
+        if payload["chat"] != self.binding.chat:
+            trace(db, None, "project_research", "fail", "recipient_binding_changed")
+            return "blocked"
+        try:
+            if job["kind"] == "project_read":
+                if self.workspace_import:
+                    text = self.workspace_import.read(db, payload["event_id"], self.binding.sender, self.binding.chat)
+                else:
+                    text = self.project_research.read(db, payload["event_id"], self.binding.sender)
+            elif job["kind"] == "project_file_index":
+                text = self.workspace_import.index(db, payload["event_id"], self.binding.sender)
+            elif job["kind"] == "project_index":
+                if job["meeting_id"] is not None:
+                    meeting = self._meeting(db, job["meeting_id"])
+                    text = self.project_tracker.index_meeting(db, meeting, payload["version"], self.binding.sender)
+                else:
+                    text = self.project_tracker.index_note(db, payload["event_id"], self.binding.sender)
+            else:
+                scope = (db, payload["project_id"], payload["question"], self.binding.sender)
+                if self.project_tracker:
+                    text = self.project_tracker.answer(*scope, workspace=self.workspace_import is not None,
+                                                       thread_id=self.thread_sync.thread_id if self.thread_sync else None,
+                                                       group_id=self.group_sync.group_id if self.group_sync else None)
+                else:
+                    text = self.project_research.answer(*scope)
+        except PermissionError:
+            trace(db, None, "project_research", "fail", "project_scope_changed")
+            return "blocked"
+        if text:
+            self._reply(db, job, payload, text)
+
+    def _accept_meeting(self, db, job, event, url, *, project_id=None, created_project=False):
+        if self.binding.single_meeting and db.execute("SELECT 1 FROM meetings LIMIT 1").fetchone():
+            self._reply(db, job, event, "这次测试已安排过代听。发送「会议状态」可查看进度。")
+            return False
+        active = db.execute("SELECT id FROM meetings WHERE closed=0").fetchone()
+        if active:
+            self._reply(db, job, event, "上一场会议仍在处理，请等结束后再发新的会议邀请。")
+            return False
+        approval = self.binding.recall_approval
+        if approval is not None:
+            used = db.execute("SELECT 1 FROM meeting_dispatch_approvals WHERE approval_id=?", (approval.id,)).fetchone()
+            if used or not approval.allows(url):
+                trace(db, None, "dispatch_approval", "fail", "approval_already_used" if used else "approval_expired_or_wrong_link")
+                self._reply(db, job, event, "这场会议需要新的联调授权。确认后可重新发送本场 Zoom 链接。")
+                return False
+        meeting_id = db.execute(
+            "INSERT INTO meetings(sender, chat, zoom_url, created_at, project_id) VALUES (?, ?, ?, ?, ?)",
+            (event["sender"], event["chat"], url, now(), project_id),
+        ).lastrowid
+        if approval is not None:
+            db.execute("INSERT INTO meeting_dispatch_approvals(approval_id, meeting_id) VALUES (?,?)",
+                       (approval.id, meeting_id))
+            trace(db, meeting_id, "dispatch_approval", "pass", "one_meeting_approval_reserved")
+        trace(db, meeting_id, "accepted", "pass", "configured_private_chat_and_zoom")
+        if self.binding.sample_capture:
+            detail = "我会整理样例转录，将纪要发回这里并归入项目。"
+        elif self.binding.automatic_recording:
+            detail = "正在核对 Zoom 自动录制授权。若进入等候室，请主持人放行。"
+        elif self.binding.host_approval:
+            detail = "请主持人在等候室放行。我入会后会向主持人申请录制。"
+        elif self.binding.shop_agent_recording:
+            detail = "请主持人在等候室放行。获准录制后，我会静音代听。"
+        else:
+            detail = "请主持人放行并允许转录。"
+        if project_id:
+            project = db.execute("SELECT name FROM projects WHERE id=?", (project_id,)).fetchone()
+            label = "已创建项目" if created_project else "项目"
+            detail = f"{label}　{detail_text(project['name'])}\n\n{detail}"
+            trace(db, meeting_id, "project_selection", "pass", "project_confirmed")
+        heading = "已收到样例会议" if self.binding.sample_capture else "已收到这场会议的邀请"
+        self._reply(db, job, event, f"**{heading}**\n\n{detail}", meeting_id)
+        enqueue(db, f"dispatch:{meeting_id}", "dispatch", meeting_id)
+        return True
+
+    def _receipt(self, db, job, kind, payload):
+        key = job["job_key"]
+        saved = self.services.lookup(key)
+        if saved is not None:
+            trace(db, job["meeting_id"], kind, "pass", "recovered_provider_receipt")
+            return saved
+        try:
+            return self.services.perform(key, kind, payload)
+        except TimeoutError:
+            saved = self.services.lookup(key)
+            trace(
+                db, job["meeting_id"], kind, "pass" if saved else "warn",
+                "reconciled_after_timeout" if saved else "provider_result_unknown",
+            )
+            return saved
+
+    def _dispatch(self, db, job, payload):
+        meeting = self._meeting(db, job["meeting_id"])
+        if meeting["closed"] or meeting["bot_id"]:
+            return
+        approval_id = db.execute("SELECT approval_id FROM meeting_dispatch_approvals WHERE meeting_id=?",
+                                 (meeting["id"],)).fetchone()
+        approval = self.binding.recall_approval
+        if (approval_id or approval) and self.services.lookup(job["job_key"]) is None:
+            if not (approval and approval_id and approval_id["approval_id"] == approval.id
+                    and approval.allows(meeting["zoom_url"])):
+                if self.services.dispatch_attempted(job["job_key"]):
+                    db.execute("UPDATE meetings SET problem='dispatch_unknown' WHERE id=?", (meeting["id"],))
+                    trace(db, meeting["id"], "dispatch", "warn", "prior_attempt_needs_reconciliation")
+                    return "blocked"
+                trace(db, meeting["id"], "dispatch_approval", "fail", "approval_not_valid_at_dispatch")
+                self._close(db, meeting["id"], "dispatch_approval_expired")
+                self._notify_recording_block(db, meeting["id"])
+                return
+        result = self._receipt(db, job, "dispatch", {
+            "meeting_id": meeting["id"], "zoom_url": meeting["zoom_url"], "muted": True,
+        })
+        if result is None:
+            db.execute("UPDATE meetings SET problem='dispatch_unknown' WHERE id=?", (meeting["id"],))
+            return "blocked"
+        if result.get("problem") in {"zoom_recording_not_authorized", "zoom_recording_unavailable", "recall_dispatch_rejected"}:
+            self._close(db, meeting["id"], result["problem"])
+            self._notify_recording_block(db, meeting["id"])
+            return
+        db.execute("UPDATE meetings SET bot_id=? WHERE id=?", (result["bot_id"], meeting["id"]))
+        trace(db, meeting["id"], "dispatch", "pass", "muted_bot_dispatched")
+
+    def _leave(self, db, job, payload):
+        meeting = self._meeting(db, job["meeting_id"])
+        if self._receipt(db, job, "leave", {"bot_id": meeting["bot_id"]}) is None:
+            return "blocked"
+        trace(db, meeting["id"], "leave", "pass", "bot_left")
+
+    @staticmethod
+    def _close(db, meeting_id, reason):
+        db.execute(
+            "UPDATE meetings SET closed=1, problem=? WHERE id=?",
+            (reason, meeting_id),
+        )
+        trace(db, meeting_id, "meeting_closed", "warn", reason)
+
+    def _recall_event(self, db, job, event):
+        meeting = db.execute("SELECT * FROM meetings WHERE bot_id=?", (event["bot_id"],)).fetchone()
+        if not meeting:
+            trace(db, None, "recall_event", "warn", "unrecognized_bot")
+            return
+        meeting_id = meeting["id"]
+        if meeting["closed"]:
+            trace(db, meeting_id, "recall_event", "warn", "meeting_already_closed")
+            return
+
+        kind = event["type"]
+        if kind == "admitted":
+            db.execute("UPDATE meetings SET admitted=1 WHERE id=?", (meeting_id,))
+        elif kind == "recording_requested":
+            if self.binding.host_approval:
+                enqueue(db, f"recording-requested:{meeting_id}", "send", meeting_id, {
+                    "chat": meeting["chat"], "text": "已入会并向主持人申请录制。请主持人在 Zoom 中选择「允许」。",
+                })
+        elif kind == "recording_allowed":
+            recording_id = event["recording_id"]
+            if meeting["recording_id"] and meeting["recording_id"] != recording_id:
+                trace(db, meeting_id, "recording", "warn", "different_recording")
+                return
+            db.execute("UPDATE meetings SET recording_id=? WHERE id=?", (recording_id, meeting_id))
+            host_trial = self.binding.host_approval or self.binding.shop_agent_recording
+            if host_trial and not meeting["recording_id"] and not meeting["end_reason"]:
+                enqueue(db, f"recording-started:{meeting_id}", "send", meeting_id, {
+                    "chat": meeting["chat"], "text": "已开始录制，正在静音代听。",
+                })
+            failed = db.execute(
+                "SELECT 1 FROM transcripts WHERE meeting_id=? AND recording_id=? AND artifact IS NULL",
+                (meeting_id, recording_id),
+            ).fetchone()
+            if failed:
+                self._close(db, meeting_id, "transcript_failed")
+                self._notify_recording_block(db, meeting_id)
+                return
+        elif kind == "call_ended":
+            reason = event["reason"]
+            if meeting["end_reason"] and meeting["end_reason"] != reason:
+                self._close(db, meeting_id, "conflicting_end_reason")
+                return
+            db.execute("UPDATE meetings SET end_reason=?, ended_at=COALESCE(ended_at, ?) WHERE id=?",
+                       (reason, event.get("ended_at"), meeting_id))
+            if reason != "host_ended":
+                self._close(db, meeting_id, reason)
+                if reason == "recording_limit_reached":
+                    self._notify_recording_block(db, meeting_id)
+                return
+        elif kind == "transcript_ready":
+            self._save_transcript(db, meeting_id, event)
+        elif kind == "transcript_failed":
+            db.execute(
+                "INSERT OR IGNORE INTO transcripts(meeting_id, recording_id) VALUES (?, ?)",
+                (meeting_id, event["recording_id"]),
+            )
+            if meeting["recording_id"] == event["recording_id"] and not self._transcript(db, meeting):
+                self._close(db, meeting_id, event.get("reason", kind))
+                self._notify_recording_block(db, meeting_id)
+                return
+        else:
+            self._close(db, meeting_id, event.get("reason", kind))
+            if kind == "permission_denied" and event.get("stop_capture"):
+                enqueue(db, f"leave:{meeting_id}", "leave", meeting_id)
+            trial_mode = self.binding.automatic_recording or self.binding.host_approval or self.binding.shop_agent_recording
+            if trial_mode and kind in {"fatal", "permission_denied"}:
+                self._notify_recording_block(db, meeting_id)
+            return
+
+        trace(db, meeting_id, kind, "pass", "meeting_event_processed")
+        self._advance(db, meeting_id)
+
+    def _save_transcript(self, db, meeting_id, event):
+        transcript = {
+            "meeting": number(meeting_id), "recording_id": event["recording_id"],
+            "transcript_id": event["transcript_id"], "segments": redact(event["segments"]),
+        }
+        if event.get("recording_started_at"):
+            transcript["recording_started_at"] = event["recording_started_at"]
+        previous = db.execute(
+            "SELECT artifact FROM transcripts WHERE meeting_id=? AND recording_id=?",
+            (meeting_id, event["recording_id"]),
+        ).fetchone()
+        if previous and previous["artifact"]:
+            if self.store.load(previous["artifact"]) != transcript:
+                trace(db, meeting_id, "transcript", "warn", "different_final_transcript")
+            return
+        artifact = self.store.save(meeting_id, "transcript", transcript)
+        db.execute(
+            """INSERT INTO transcripts VALUES (?, ?, ?, ?)
+               ON CONFLICT(meeting_id, recording_id) DO UPDATE SET
+                   transcript_id=excluded.transcript_id, artifact=excluded.artifact""",
+            (meeting_id, event["recording_id"], event["transcript_id"], artifact),
+        )
+
+    def _prepare_model(self, db, job):
+        meeting = self._meeting(db, job["meeting_id"])
+        if meeting["closed"]:
+            return None, "done"
+        if not self._authorized(db, meeting):
+            trace(db, meeting["id"], job["kind"], "warn", "awaiting_grant")
+            return None, "paused"
+        return meeting, None
+
+    def can_reissue_notes(self, db, meeting):
+        return bool(
+            meeting["admitted"] and meeting["end_reason"] == "host_ended"
+            and self._authorized(db, meeting) and self._transcript(db, meeting)
+            and ((meeting["closed"] and meeting["quality"] == "needs_review" and meeting["notes"])
+                 or meeting["problem"] == "model_unavailable")
+        )
+
+    def reissue_notes(self, db, meeting):
+        issues = self.store.load(meeting["notes"])["review_issues"] if meeting["notes"] else []
+        feedback = [*issues, f"第 {meeting['note_revision'] + 1} 版重新校对，沿用原会议转录。"]
+        db.execute(
+            """UPDATE meetings SET closed=0, notes=NULL, quality=NULL, candidate=NULL, problem=NULL,
+               attempt=1, feedback=?, note_revision=note_revision+1 WHERE id=?""",
+            (encode(feedback), meeting["id"]),
+        )
+        trace(db, meeting["id"], "note_reissue", "pass", "reprocessed_flagged_note_from_final_transcript")
+        self._advance(db, meeting["id"])
+
+    def _generate(self, db, job, payload):
+        meeting, state = self._prepare_model(db, job)
+        if state:
+            return state
+        transcript = self._transcript(db, meeting)
+        segments = self.store.load(transcript["artifact"])["segments"]
+        try:
+            draft = self.notes.generate(segments, json.loads(meeting["feedback"] or "[]"))
+            validate_draft(draft, segments)
+            draft = normalize_draft(draft)
+        except TimeoutError:
+            self._model_blocked(db, job)
+            return "blocked"
+        except (KeyError, TypeError, ValueError) as error:
+            detail = str(error) if isinstance(error, ValueError) else "字段缺失或类型错误"
+            issues = [f"纪要校验失败（{detail}）。请复查引用和状态字段。"]
+            trace(db, meeting["id"], "generate", "fail", "invalid_candidate", model=self.notes.model, cost=self.notes.cost)
+            self._revise_or_publish(db, meeting, transcript, {"title": "", "items": []}, issues)
+            return
+        artifact = self.store.save(meeting["id"], f"candidate-{meeting['attempt']}", {
+            "meeting": number(meeting["id"]), "title": draft["title"], "items": draft["items"],
+            "transcript": transcript["artifact"],
+        })
+        db.execute("UPDATE meetings SET candidate=? WHERE id=?", (artifact, meeting["id"]))
+        trace(db, meeting["id"], "generate", "pass", "grounded_candidate_saved", model=self.notes.model, cost=self.notes.cost)
+        self._advance(db, meeting["id"])
+
+    def _review(self, db, job, payload):
+        meeting, state = self._prepare_model(db, job)
+        if state:
+            return state
+        transcript = self._transcript(db, meeting)
+        segments = self.store.load(transcript["artifact"])["segments"]
+        candidate = self.store.load(meeting["candidate"])
+        draft = {"title": candidate.get("title", ""), "items": candidate["items"]}
+        try:
+            issues = self.notes.review(segments, draft)
+        except TimeoutError:
+            self._model_blocked(db, job)
+            return "blocked"
+        trace(
+            db, meeting["id"], "review", "warn" if issues else "pass",
+            "needs_correction" if issues else "review_passed", model=self.notes.model, cost=self.notes.cost,
+        )
+        self._revise_or_publish(db, meeting, transcript, draft, issues)
+
+    def _model_blocked(self, db, job):
+        meeting_id = job["meeting_id"]
+        trace(db, meeting_id, job["kind"], "warn", "model_result_unavailable", model=self.notes.model)
+        db.execute("UPDATE meetings SET problem='model_unavailable' WHERE id=?", (meeting_id,))
+
+    def _notify_recording_block(self, db, meeting_id):
+        meeting = self._meeting(db, meeting_id)
+        enqueue(db, f"recording-block:{meeting_id}", "send", meeting_id, {
+            "chat": meeting["chat"], "text": self._status(db, meeting) + "。",
+        })
+
+    def _revise_or_publish(self, db, meeting, transcript, draft, issues):
+        meeting_id = meeting["id"]
+        if issues and meeting["attempt"] == 1:
+            db.execute(
+                "UPDATE meetings SET attempt=2, candidate=NULL, feedback=? WHERE id=?",
+                (encode(issues), meeting_id),
+            )
+        else:
+            quality = "needs_review" if issues else "reviewed"
+            note = {
+                "schema_version": 2, "meeting": number(meeting_id), "quality": quality,
+                "title": draft["title"], "ended_at": meeting["ended_at"], "items": draft["items"],
+                "limited_recording": bool(meeting["limited_recording"]),
+                "transcript": transcript["artifact"], "review_issues": issues,
+            }
+            if meeting["project_id"]:
+                note["project_id"] = meeting["project_id"]
+            if meeting["note_revision"] > 1:
+                note["note_revision"] = meeting["note_revision"]
+            artifact = self.store.save(meeting_id, "notes-v2", note)
+            db.execute("UPDATE meetings SET notes=?, quality=? WHERE id=?", (artifact, quality, meeting_id))
+            trace(db, meeting_id, "note_saved", "warn" if issues else "pass", quality)
+        self._advance(db, meeting_id)
+
+    def _send(self, db, job, payload):
+        meeting_id = job["meeting_id"]
+        meeting = self._meeting(db, meeting_id) if meeting_id is not None else None
+        if payload["chat"] != self.binding.chat or (
+            meeting and (meeting["sender"], meeting["chat"]) != (self.binding.sender, self.binding.chat)
+        ):
+            trace(db, meeting_id, "delivery", "fail", "recipient_binding_changed")
+            return "blocked"
+        scope = payload.get("thread_minutes_scope")
+        if scope and (not self.thread_sync or not thread_minutes.still_available(
+            db, self.binding.sender, scope["project_id"], self.thread_sync.thread_id,
+            scope["binding_key"], scope["versions"],
+        )):
+            trace(db, None, "thread_minutes", "warn", "thread_digest_delivery_scope_changed")
+            return "blocked"
+        if payload.get("note_page"):
+            if meeting["closed"]:
+                return
+            if not self._authorized(db, meeting):
+                trace(db, meeting_id, "delivery", "warn", "awaiting_grant")
+                return "paused"
+            if (payload.get("layout_version") is None and payload["note_page"] == 1 and meeting["notes"]
+                    and self.services.lookup(job["job_key"]) is None):
+                self._queue_note_pages(db, meeting, replace_queued=True)
+                payload = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (job["id"],)).fetchone()[0])
+            if payload["note_page"] > 1 and self.services.lookup(
+                note_job_key("notes", meeting, payload["note_page"] - 1)
+            ) is None:
+                return "blocked"
+        message = payload["text"]
+        if (payload.get("card_title") == PRIVATE_GUIDE_TITLE or message.startswith(PRIVATE_GUIDE_TITLE)
+                or (message.startswith("会议代听（") and "<编号>" in message)):
+            message = self.guide
+            payload = {**payload, "card_title": PRIVATE_GUIDE_TITLE}
+        payload = {**payload, "text": private_text(message) or "发送 /help 可查看用法。"}
+        if self._receipt(db, job, "send", payload) is None:
+            trace(db, meeting_id, "delivery", "warn", "result_unknown")
+            if payload.get("note_page"):
+                db.execute("UPDATE meetings SET problem='delivery_unknown' WHERE id=?", (meeting_id,))
+            return "blocked"
+        if payload.get("note_page") and payload["note_page"] == payload["page_count"]:
+            db.execute("UPDATE meetings SET closed=1 WHERE id=?", (meeting_id,))
+            trace(db, meeting_id, "delivery", "pass", "delivered_to_origin_chat")
+            if self.project_tracker and meeting["project_id"]:
+                version = meeting["note_revision"]
+                enqueue(db, f"project-meeting:{meeting_id}:{version}", "project_index", meeting_id,
+                        {"chat": meeting["chat"], "version": version})
+
+    def _status(self, db, meeting):
+        if meeting["problem"] == "user_left":
+            if not meeting["bot_id"]:
+                return "已取消这场会议的代听"
+            confirmed = db.execute("SELECT 1 FROM trace WHERE meeting_id=? AND stage='leave' AND outcome='pass'",
+                                   (meeting["id"],)).fetchone()
+            return "已退出这场会议" if confirmed else "已请求退出会议，等待 Zoom 确认"
+        problems = {
+            "removed": "主持人已将我移出会议",
+            "permission_denied": "这场会议未允许录制，无法生成纪要", "fatal": "这场会议未能完成代听",
+            "meeting_requires_sign_in": "Zoom 要求登录，我未能加入这场会议",
+            "ended_unknown": "无法确认会议是否由主持人正常结束",
+            "recording_limit_reached": "已达到本场录制时长上限，我已退出会议，未生成完整纪要",
+            "conflicting_end_reason": "会议结束信息存在冲突，需要核对",
+            "transcript_failed": "未能取得完整的会议转录，暂时无法提供纪要",
+            EMPTY_TRANSCRIPT: "录制已结束，但转录服务没有返回有效发言，无法生成纪要",
+            "dispatch_unknown": "还无法确认是否成功安排代听",
+            "recall_dispatch_rejected": "Recall 拒绝了派会请求。请核对会议链接和 Recall 配置",
+            "dispatch_approval_expired": "派会前本场联调授权已失效，需要重新确认后再发起代听",
+            "delivery_unknown": "无法确认纪要是否送达，你可以发送「查看纪要」",
+            "model_unavailable": "会议转录已保存。发送「重试纪要」可以重新整理",
+            "zoom_recording_not_authorized": "Zoom 未授权本场自动录制，因此本场未安排代听。请核对主持人的授权和录制设置",
+            "zoom_recording_unavailable": "暂时无法核对 Zoom 的录制权限，因此本场未安排代听",
+            "zoom_recording_token_rejected": "Zoom 未确认本场录制权限，已停止代听",
+            "recording_approval_unverified": "无法核实主持人已批准录制，未生成纪要",
+            "recording_request_rejected": "Zoom 未受理录制申请，请主持人核对本场是否允许申请录制",
+            "recording_start_rejected": "主持人已批准，但录制未能开始，未生成纪要",
+            "recording_not_started": "本场录制未能开始，未取得转录",
+            "recording_not_started_timeout": "入会后等待录制开始超时，未取得转录",
+            "waiting_room_timeout": "在等候室等待主持人放行超时，已退出本场代听",
+            "trial_time_limit": "代听已到本次测试时限，未生成纪要",
+            AUTO_RECORDING_CHECK_FAILED: "无法确认本场自动录制权限，已停止整理纪要",
+        }
+        if meeting["problem"]:
+            return problems.get(meeting["problem"], "这场会议的代听结果仍需核对")
+        if meeting["closed"] and meeting["notes"]:
+            return "已回传待复核稿" if meeting["quality"] == "needs_review" else "纪要已回传"
+        if meeting["end_reason"] == "host_ended":
+            if not meeting["admitted"] or not self._transcript(db, meeting):
+                return "主持人已结束会议，正在等待可用于整理纪要的转录"
+            if not self._authorized(db, meeting):
+                return "等待授权生成纪要"
+            return "纪要已整理，正在发送" if meeting["notes"] else "正在整理并核对纪要"
+        if meeting["admitted"]:
+            if self.binding.host_approval and not meeting["recording_id"]:
+                return "已入会，正在等待主持人批准录制或确认录制开始"
+            return "静音代听中" if meeting["recording_id"] else "已入会，等待转录许可"
+        return "正在等待主持人放行" if meeting["bot_id"] else "正在安排加入会议"

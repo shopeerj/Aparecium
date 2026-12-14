@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Manage the configured Aparecium login service and verify connectivity."""
+import argparse
+import json
+import os
+import plistlib
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from mtgbuddy.recall import load_recall_profile
+from mtgbuddy.seatalk_keychain import app_secret
+from mtgbuddy.skills.project_progress.groups import GroupSync
+from mtgbuddy.skills.project_progress.threads import ThreadSync
+
+
+LABEL = "com.mtgbuddy.aparecium"
+DOMAIN = f"gui/{os.getuid()}"
+SERVICE = f"{DOMAIN}/{LABEL}"
+PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def launch(*args, check=True):
+    process = subprocess.run(
+        ["/bin/launchctl", *args], text=True, capture_output=True, timeout=15, check=False,
+    )
+    if check and process.returncode:
+        raise ValueError(f"macOS 无法执行 {args[0]}。{process.stderr.strip()}")
+    return process
+
+
+def pid():
+    result = launch("print", SERVICE, check=False)
+    match = re.search(r"^\s*pid = (\d+)$", result.stdout, re.MULTILINE)
+    return int(match[1]) if match else None
+
+
+def profile():
+    with PLIST.open("rb") as data:
+        config = plistlib.load(data)
+    args = config.get("ProgramArguments", [])
+    if config.get("Label") != LABEL or Path(config.get("WorkingDirectory", "")).resolve() != ROOT:
+        raise ValueError("LaunchAgent 与当前项目目录不匹配。")
+    if args[1:6] != ["-u", "-m", "mtgbuddy", "project-seatalk", "--websocket"]:
+        raise ValueError("LaunchAgent 尚未配置 Aparecium 的 WebSocket 入口。")
+    options = {}
+    for index, option in enumerate(args[6:], 6):
+        if option.startswith("--"):
+            following = args[index + 1] if index + 1 < len(args) else ""
+            options[option] = None if following.startswith("--") else following
+    required = ("--state-dir", "--seatalk-state-dir", "--keychain-helper", "--app-id", "--codex-executable",
+                "--thread-sync", "--thread-route")
+    if any(not options.get(field) for field in required):
+        raise ValueError("LaunchAgent 缺少本机目录、凭据或线程配置。")
+    return args[0], options
+
+
+def preflight(executable, options):
+    for path in (executable, options["--keychain-helper"], options["--codex-executable"]):
+        if not Path(path).is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"找不到可执行文件 {path}")
+    state = Path(options["--state-dir"])
+    if not state.is_dir() or state.stat().st_mode & 0o077:
+        raise ValueError("本机项目目录缺失，或目录权限不是本人专用。")
+    inbox = Path(options["--seatalk-state-dir"]) / "workflow.sqlite3"
+    with sqlite3.connect(inbox.as_uri() + "?mode=ro", uri=True) as db:
+        owner = db.execute("SELECT employee_code FROM seatalk_owner WHERE app_id=?",
+                           (options["--app-id"],)).fetchone()
+    if not owner:
+        raise ValueError("Aparecium 缺少已验证的私聊归属。")
+    route = json.loads(Path(options["--thread-route"]).read_text())
+    sync = ThreadSync(owner[0], options["--thread-sync"], callback_route=route)
+    with sqlite3.connect((state / "workflow.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+        bound = db.execute("SELECT group_id FROM project_thread_binding WHERE owner=? AND thread_id=?",
+                           (owner[0], sync.thread_id)).fetchone()
+    if bound and bound[0] is not None and bound[0] != sync.callback_group_id:
+        raise ValueError("已绑定的线程与本机核准的群不一致。")
+    if options.get("--group-profile"):
+        group_profile = json.loads(Path(options["--group-profile"]).read_text())
+        GroupSync(owner[0], group_profile, None)
+    if "--recall-profile" in options:
+        load_recall_profile(Path(options["--recall-profile"] or ""))
+    if "--pdf-uploads" in options:
+        result = subprocess.run([executable, "-c", "import pypdf"], capture_output=True, timeout=15, check=False)
+        if result.returncode:
+            raise ValueError("运行 PDF 上传需要在常驻服务的 Python 环境安装 pypdf。")
+    app_secret(options["--keychain-helper"], options["--app-id"])
+
+
+def connected(state, expected_pid):
+    if not expected_pid:
+        return False
+    try:
+        report = json.loads((state / "seatalk-connection.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return report.get("state") == "connected" and report.get("pid") == expected_pid
+
+
+def wait_for_connection(state, previous_pid=None):
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        running = pid()
+        if running != previous_pid and connected(state, running):
+            print(f"Aparecium 已运行并连接 SeaTalk（进程 {running}）。")
+            return
+        time.sleep(0.5)
+    raise ValueError(f"服务尚未连上 SeaTalk。可查看 {state / 'login-service-errors.log'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="启动、关闭、重启或查看本机 Aparecium 服务")
+    parser.add_argument("action", choices=("start", "stop", "restart", "status"))
+    action = parser.parse_args().action
+    try:
+        if action == "stop":
+            launch("disable", SERVICE)
+            if launch("print", SERVICE, check=False).returncode == 0:
+                launch("bootout", SERVICE)
+            if launch("print", SERVICE, check=False).returncode == 0:
+                raise ValueError("Aparecium 仍在运行。")
+            print("Aparecium 已关闭。下次执行 start 后恢复自动启动。")
+            return
+        executable, options = profile()
+        state = Path(options["--state-dir"])
+        running = pid()
+        if action == "status":
+            if connected(state, running):
+                print(f"Aparecium 已运行并连接 SeaTalk（进程 {running}）。")
+                return
+            raise ValueError("Aparecium 正在连接 SeaTalk。" if running else "Aparecium 当前已关闭。")
+        preflight(executable, options)
+        launch("enable", SERVICE)
+        loaded = launch("print", SERVICE, check=False).returncode == 0
+        if action == "restart" and loaded:
+            launch("bootout", SERVICE)
+            loaded = False
+        if not loaded:
+            launch("bootstrap", DOMAIN, str(PLIST))
+        wait_for_connection(state, running if action == "restart" else None)
+    except (OSError, ValueError, TypeError, IndexError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

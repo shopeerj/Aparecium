@@ -1,0 +1,12 @@
+__pycache__/
+.local/
+.venv/
+.DS_Store
+.env
+.env.*
+!.env.example
+
+/Shop Agent 会议代听助手交接文档.docx
+/Shop-PM-Agent-源码-*.zip
+/docs/mtgbuddy-thinking.md
+/docs/project-progress-thinking.md

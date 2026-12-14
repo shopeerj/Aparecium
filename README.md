@@ -1,1 +1,208 @@
 # Aparecium
+
+Aparecium 是运行在本机的 SeaTalk 会议助手。它支持 Zoom 代听、纪要回传、项目归档，以及按项目查询进展、待办和原话。Python 模块名为 `mtgbuddy`。
+
+## 跑通模拟会议
+
+在项目目录用 Python 3.9 或更新版本运行回放和测试。会议回放使用本机模拟服务。
+
+```sh
+python3 -m mtgbuddy dry-run
+python3 -m unittest discover -s tests -v
+```
+
+回放派发两场使用同一试点链接的模拟会议。第一场在最终转录先到、派会回执丢失和投递前重启的条件下完成，复核修订后自动投递。第二场将证据中的听不清片段标为待复核并投递。输出包含原模拟私聊的回执、纪要和分页查询结果。
+
+每次回放写入新的 `.local/dry-runs/run-*` 目录，控制台最后一行给出路径。 `workflow.sqlite3` 保存会议、作业时延和判定记录，`provider.sqlite3` 保存模拟服务的回执，`workflow-artifacts/` 保存带校验值的脱敏转录、候选稿和交付纪要。模型日志显示 `fixture-notes`，模拟费用为 0。
+
+## 手动发送模拟事件
+
+```sh
+python3 -m mtgbuddy serve
+```
+
+服务默认绑定本机端口 `8765`。另开终端，在项目目录发送一条模拟私聊邀请和一条状态查询。
+
+```sh
+python3 - <<'PY'
+from mtgbuddy.dry_run import ZOOM_URL, chat_event, submit
+
+submit(8765, "seatalk", chat_event("manual-invite", ZOOM_URL))
+submit(8765, "seatalk", chat_event("manual-status", "会议状态"))
+PY
+```
+
+回执保存在 `.local/server/provider.sqlite3`。再次演练可用 `--state-dir` 指向一个新目录。已持久化的工作在重新启动后续跑。 `/health` 响应显示模拟服务状态。模拟回放也覆盖单场授权和关闭常驻授权的历史分支。实际私聊默认生成纪要，发送 `/help` 随时查看由当前已启用 Skill 汇总的指南。
+
+## B 第一批本机验收
+
+运行已确认的「Atlas 支付灰度」私聊样例。回放使用同一 Zoom 链接的两场模拟会议和三条个人备注，全部通过本机签名模拟回调。
+
+```sh
+python3 -m mtgbuddy project-dry-run
+```
+
+回放核对新建项目、编号选择、重启恢复与连续录入。个人建议保留为备选，第二场的分歧在当次归档时提示，后续查询并列时间、角色和原话。发起人在私聊写明双方确认后更新项目进展，待办期限和负责人可追溯。终端会显示整个私聊，亦保存为 `.local/project-dry-runs/run-*/private-chat.md`。本次回放使用模拟模型，费用为 0。
+
+发送不带项目的材料时，可回复编号、项目全名或唯一关键词。Bot 也会提示「接下来发的都归 项目名」。只有收到这条明确指令才连续录入。可用「结束录入」关闭，也可以在个别消息里另写项目。编号用于当前待归属消息，选定后沿用原素材。
+
+### 在 SeaTalk 私聊体验样例
+
+使用现有的 SeaTalk 本人绑定，通过一次性本机设置页注入应用凭据。样例模式使用单独的本机目录，只受理「样例会议一」与「样例会议二」，会议部分由模拟转录驱动，查询与归档回复发回本人私聊。
+
+```sh
+python3 -m mtgbuddy project-seatalk --sample-meetings \
+  --state-dir .local/project-seatalk-samples \
+  --configure-app '<App ID>'
+```
+
+### 项目路由与 Workspace 读取原型
+
+```sh
+python3 -m mtgbuddy serve --projects --state-dir .local/project-replay
+```
+
+该入口用于手动验证本机项目路由和材料计数。已绑定本人私聊的单场真实会议联调服务可以在 `trial` 中显式传入 `--projects`，走第一批的登记与查询路径，由公司 Codex `gpt-6.2-sol` 抽取证据。
+
+较早的 Workspace 读取原型保留在单场服务的 `--workspace-materials` 模式下，和第一批模式分开。该原型通过进程环境提供获准的 Google Workspace 只读访问令牌 `MTGBUDDY_GOOGLE_ACCESS_TOKEN`，令牌只交给 Google 的指定 API。
+
+发送「项目名：材料链接」可读取 Google Doc、Google Sheets 页签、带可用线程标识的 Gmail 链接及可提取文字的 Drive PDF。发送「项目名：最新进展？」或「项目名：有哪些待办？」可查询已读取材料、项目纪要和备注。答复会给出原话、材料位置和能够核实的时间与作者，并区分待处理和读取失败。每条查询最多使用最近 36 条证据。SeaTalk 附件和指定线程使用下述项目联调入口。
+
+PDF 读取使用 `pypdf`。常驻服务使用自己的 `.local/seatalk-live-venv`，独立材料联调可用 `.local/project-venv`。首次读取与查询用合成 PDF 验收，真实读取仅在本人发送附件并明确项目归属后进行。
+
+## B 第二批材料接入
+
+用下列命令回放 Atlas 样例。回放按 Docs、Sheets、PDF 顺序导入三份材料，再刷新第二版，核对当前进展、待办、原文定位及旧版留存。PDF 样例走实际本机文本提取。
+
+```sh
+.local/project-venv/bin/python -m mtgbuddy workspace-dry-run
+```
+
+Aparecium 私聊发「项目名：链接」即可导入。Sheets 使用指定页签的链接。再发同一个链接，或发送「项目名：刷新材料 链接」，可读取新版。用「项目名：查看历史原文 关键词」读取已归档的原话，链接打开当前文件。普通进展与待办只引用当前可用版本，文件访问被明确拒绝后暂停引用该文件和历史版本。
+
+读取真实公司文件时，使用独立的本人联调目录，以相同 Python 环境启动 `project-seatalk --workspace-materials`。对每条获准链接传入一次 `--workspace-allow-link`，未列出的文件或 Sheets 页签会在调用 Google 之前拒绝。通过 `--configure-app` 的一次性本机设置页填入获准的 Google 访问令牌，也可用进程环境中的 `MTGBUDDY_GOOGLE_ACCESS_TOKEN`。Google 授权须覆盖指定测试文件和所需 API。隔离目录内按原链接导入与刷新，测试文件由用户修改。当前验收使用样例 Google 响应，真实 Google OAuth 和公司文件访问待授权验证。
+
+本人 PDF 联调可用 `project-seatalk --pdf-uploads '测试文件.pdf'` 启用获准附件。用 SeaTalk 私聊输入框的文件选择器上传 PDF，收到归属提示后选项目。将同名 PDF 上传到同一项目可刷新，并继续查询旧版原话。Bot 下载 SeaTalk 签名事件中的附件，引用文件名、上传时间和页码。
+
+真实 Google Docs、Sheets 和 Confluence 接入暂缓。
+
+## B 第三批 SeaTalk 指定线程
+
+```sh
+python3 -m mtgbuddy thread-dry-run
+```
+
+回放用本机 HTTP 接收模拟签名事件，以 Atlas 和 Orion 验证两种绑定入口、项目归属、增量去重、原文定位和重启恢复。也核对其他群或线程、冒用身份、暂停期间的消息、移出后原文失效，以及只读补同步的版本更新。回放使用合成消息和模拟 SeaTalk API。
+
+已获准联调的单条线程通过 `project-seatalk --thread-sync '<线程根消息分享链接>'` 指定。私聊发「绑定 线程分享链接」，或在指定线程里发「@Aparecium 绑定」，再在私聊选择项目。已知道项目时，可在私聊发「项目名：绑定 线程分享链接」，也可在线程发「@Aparecium 绑定到 项目名」。项目名唯一匹配时直接绑定。SeaTalk 会推送 Bot 曾被提及的线程的新消息；首次使用可在该线程提及一次。收到同步确认后可发「项目名：查看原文 关键词」，核对时间、原话和原消息链接。
+
+在真实租户中，SeaTalk 分享链接的消息标识可能与应用回调的线程标识不同。用同一条已授权的实测回复核对两种标识后，可将核准映射保存到本机，并在启动时使用 `--thread-route`。该配置同时校验根消息、回调群和回调线程。能核对原消息分享链接时使用该链接，否则引用原线程和发言时间。
+
+发「线程状态」「暂停线程同步」「继续线程同步」「解绑线程」管理绑定。离开群组或解除绑定后，先前同步的该来源退出项目原文查询。历史补同步需要额外的单线程读取权限，获准后可用 `--thread-read` 启用「补同步线程」。每次最多读取两页，包含平台可见、且在本轮启用之后的新增消息和已知编辑。平台最多提供最近七天的回复。当前线程原文可查，项目进展与待办继续使用已校验的项目陈述。 [SeaTalk 线程事件](https://open.seatalk.io/docs/new_message_received_from_thread) · [单线程接口](https://open.seatalk.io/docs/Get-Thread-by-Thread-ID)
+
+### 本机常驻
+
+项目服务支持 `project-seatalk --websocket --app-id '<App ID>'`。同一入口用 `--configure-app` 可通过一次性本机设置页验证 App Secret，并存入 macOS 钥匙串。此模式依赖 `websocket-client`，钥匙串助手用系统 Swift 编译。
+
+```sh
+python3 -m venv .local/seatalk-live-venv
+mkdir -p .local/bin
+.local/seatalk-live-venv/bin/python -m pip install 'websocket-client==1.9.0'
+.local/seatalk-live-venv/bin/python -m pip install 'pypdf==6.21.4'
+/usr/bin/swiftc -O mtgbuddy/seatalk_keychain.swift -o .local/bin/mtgbuddy-seatalk-keychain
+```
+
+连接 SeaTalk 后，在开放平台验证并保存 WebSocket 投递方式。已核准的单线程使用相同的 `--thread-sync` 和 `--thread-route`。本机 Aparecium 登录服务名为 `com.mtgbuddy.aparecium`，配置在用户的 `~/Library/LaunchAgents`，运行日志在试点本机目录。服务随用户登录启动、进程退出后重连。Mac 休眠、关机或断网时实时接收暂停。 [SeaTalk WebSocket 回调](https://open.seatalk.io/docs/WebSocket-Event-Callback)
+
+常驻入口通过 `--pdf-uploads` 接收本人私聊的 PDF。使用 SeaTalk 原生文件按钮发送附件，再指定项目。在同一项目上传同名文件会建立新版本，可用「项目名：查看历史原文 关键词」查到旧版页码和原话。只需限定测试文件时，可以给 `--pdf-uploads` 指定文件名。
+
+A 的常驻入口复用 Recall 东京区适配器。获得单场授权后，在 LaunchAgent 参数中配置 `--recall-profile`，指向本人专用的 `0600` JSON。文件包含 `approval_id`、`zoom_url`、带时区的 `dispatch_before` 和 `api_key`，测试确需限制录制时间时才填 `recording_limit_seconds`。每个 `approval_id` 仅可登记一次派会，服务在发起 Recall 调用前复查有效期。主持人结束会议后，服务轮询同一次录制的最终转录，用公司 Codex 生成与复核纪要，再回到本人私聊并归入所选项目。派会和回传沿用已落盘回执，重启后继续跟踪已派出的 Bot。保留同一工作区凭据到转录与费用估算登记完毕。 [Recall 派会 API](https://docs.recall.ai/reference/bot_create)
+
+短会联调时，以 Aparecium 私聊的「已开始录制」作为发言信号。达到配置的录制上限后，Bot 自动退出并在原私聊提示结果。完整纪要与项目自动归档要求主持人正常结束会议和同一次录制的有效转录。 [Recall 自动离会参数](https://docs.recall.ai/docs/automatic-leaving-behavior)
+
+### 启动、关闭和重启
+
+在本项目目录运行以下命令。
+
+```sh
+./scripts/aparecium status
+./scripts/aparecium start
+./scripts/aparecium stop
+./scripts/aparecium restart
+```
+
+`start` 和 `restart` 会检查本机目录、运行时、钥匙串、已验证的私聊及核准的线程配置，等 WebSocket 接通后返回。`stop` 停止服务并关闭登录自启动。`start` 会恢复。App Secret 轮换后仍通过一次性本机设置页更新钥匙串。
+
+私聊发「项目名：线程纪要」，可整理该项目已同步的线程文字。「背景」标明消息覆盖范围，后续栏目列出结论与分歧、行动项及原文引用。
+
+### 群聊绑定（暂停）
+
+只有在 SeaTalk 批准 **Get Chat History** 后，才为指定群配置 `--group-profile`。配置文件包含 `group_id`、`name` 和可选群分享链接 `url`。私聊发送「项目名：绑定群聊」可绑定获准的群，从绑定时起增量读取文字消息。「群聊状态」显示同步状态。「查看原文」可按关键词核对。线程与群同时收录同一条消息时，查询合并引用。 [SeaTalk 群聊历史接口](https://open.seatalk.io/docs/get-chat-history)
+
+## 实会接入关卡
+
+### SeaTalk 私聊收发验证
+
+真实验证入口使用由 SeaTalk 应用提供的 `SEATALK_APP_ID`、`SEATALK_APP_SECRET`、`SEATALK_SIGNING_SECRET` 和你的 `SEATALK_EMPLOYEE_CODE`。在本机进程环境注入这些值，并通过获准的固定 HTTPS 入口将 `/webhooks/seatalk` 转发到本机端口 `8766`。应用订阅 Bot 私聊消息事件。 [SeaTalk 官方回调适配器](https://github.com/seatalk-io/cs-bot/tree/main/cs_bot/adapters/sop_bot) · [SeaTalk 官方 API 客户端](https://github.com/seatalk-io/cs-bot/blob/main/cs_bot/libs/seatalk_openapi/client.py)
+
+```sh
+python3 -m mtgbuddy seatalk
+```
+
+首次联调也可以运行 `python3 -m mtgbuddy seatalk --configure-app <App ID>`。终端给出仅本机访问的一次性设置页，凭据保留在进程内存。服务打印首次私聊绑定用的测试命令，验签成功后将发件人绑定到该应用。
+
+在已绑定账号的 Bot 私聊发送 `/mtgbuddy ping test-01`。预期收到私聊连接正常的回执。应用先确认回调挑战，再验证私聊签名和发件人。重复事件复用本地受理结果，发送结果不明确时留存状态供核对。真实验证回执和处理记录写入 `.local/seatalk-live/workflow.sqlite3`。
+
+### 单场真实会议联调
+
+经授权后，用已经绑定的 Aparecium App ID 启动单场服务。
+
+```sh
+python3 -m mtgbuddy trial --state-dir .local/trial-01 --recording-limit-seconds 180 --configure-app '<App ID>'
+```
+
+一次性本机设置页接收 SeaTalk 凭据、Recall 东京区 API Key 和获准的测试 Zoom 参会链接。服务复用 `.local/seatalk-live` 的本人绑定。将获准的 HTTPS 回调转发到 `127.0.0.1:8766/webhooks/seatalk`。测试会议开始后，从本人私聊发送获准的 Zoom 链接或 `/会议 开始联调`。主持人放行 Bot，按 Zoom 的权限提示操作，在发言完成后选择「结束所有人的会议」。每个试跑目录仅派会一次，可发「会议状态」核对进度。
+
+单场联调按 Bot ID 轮询 Recall。以上命令把本场试跑的录制上限设为 3 分钟，原版方式的试跑默认上限为 60 秒。Recall 转录保留 24 小时。用获准的非敏感发言素材，在主持人结束会议后读取该录制的最终转录，经公司 Codex `gpt-6.2-sol` 生成和复核，将纪要发回原私聊。处理状态、派会和投递回执、模型用量及费用估算保存在该次试跑目录。结果不明时用同一目录核对，避免重复派会或投递。
+
+正式录制调用默认省略 `in_call_recording_timeout`，录制正常持续到会议结束，也支持私聊「停止代听」。单场测试入口始终注入显式录制上限。正式长会入口需独立实会验收。 [Recall 自动离会参数](https://docs.recall.ai/reference/bot_create.md)
+
+### 入会后录制
+
+派会时启用 Recall 流式转录，关闭混合视频保存，并使用 Recall 默认的录制触发条件。会议由 Zoom 控制候场与录制权限。 [Recall 派会参数](https://docs.recall.ai/reference/bot_create.md) · [Recall 录制控制](https://docs.recall.ai/docs/recording-control)
+
+当纪要标记待复核，或最终转录已保存但模型生成失败，原私聊可发送「重试纪要」。服务用本场已保存的转录重新整理，先回执，再返回新版本。重试复用同一场会议，历史版本和投递回执保存在本机。
+
+### 逐场请求录制诊断
+
+```sh
+python3 -m mtgbuddy trial --state-dir .local/trial-host-approval-01 \
+  --request-recording-permission --recording-limit-seconds 60 --configure-app '<App ID>'
+```
+
+该选项以 `recording_config: null` 派会。Bot 确认已入会后发送一次申请，收到批准事件才启动录制。候场最多 60 秒，入会后默认等待 45 秒，录制最多 60 秒。请求或启动应答不明时读取同一个 Bot 的状态，避免重复申请或重新开始录制。通过本机模拟验证批准、拒绝、超时和重启恢复。 [Recall 录制申请](https://docs.recall.ai/reference/bot_request_recording_permission_create) · [Recall 录制控制](https://docs.recall.ai/docs/recording-control)
+
+### Zoom OAuth 预授权
+
+使用获准的用户级 Zoom OAuth App，授予主持人本地录制令牌权限 `meeting:read:local_recording_token`。通过本机密钥管理提供 `ZOOM_OAUTH_CLIENT_ID` 和 `ZOOM_OAUTH_CLIENT_SECRET`。用应用已登记的回调地址启动一次授权，回调转发给本机端口 `8767`。授权后凭据保存在权限为 `0600` 的本机文件 `.local/zoom-oauth/credentials.json`，访问令牌自动续期。
+
+```sh
+python3 -m mtgbuddy zoom-authorize --redirect-uri '<Zoom 已登记回调 URL>'
+```
+
+使用批准的 HTTPS 入口，将 `/webhooks/recall/zoom-recording/` 前缀转发到本机试跑服务。通过进程环境提供 `RECALL_RECORDING_CALLBACK_ORIGIN` 和 `RECALL_WORKSPACE_VERIFICATION_SECRET`。
+
+```sh
+python3 -m mtgbuddy trial --state-dir .local/trial-auto-01 --recording-limit-seconds 180 \
+  --automatic-recording --configure-app '<App ID>'
+```
+
+在本人私聊派发后，服务先核对主持人的 Zoom 录制授权。授权通过时才创建 Recall Bot。Recall 获取录制令牌的请求须验签并属于该场活动任务。会议的密码、候场、入会身份和录制告知仍由 Zoom 执行。自动录制已通过本机模拟验收，真实验收需公司 OAuth App、主持人授权和获准回调。 [Zoom 录制令牌](https://developers.zoom.us/docs/api/meetings/) · [Recall 签名回调](https://docs.recall.ai/docs/authenticating-requests-from-recallai)
+
+### 私聊开场与指南
+
+平台启用 `user_enter_chatroom_with_bot` 后，本人首次进入私聊会收到一次欢迎语。常驻服务与单场联调共用本机欢迎记录，重进私聊或重启服务不会重复发送。 [SeaTalk 私聊进入事件](https://open.seatalk.io/docs/user_enter_chatroom_with_bot)
+
+在 Aparecium 私聊发送 `/help` 可查看发起代听、添加材料、查项目和同步讨论的操作示例。常驻指南始终显示会议用法，并说明每场派会前需登记授权。查看和重试已有纪要可在单场 Recall 配置清理后继续使用。PDF、外部链接、线程和群聊的说明随对应能力启用。
+
+私聊纪要按「会议背景、关键结论、待确认问题、行动项」展示，正文标明方案或目标。有可靠记录时显示北京时间和可识别发言者，末尾注明可核对的转录来源。用「查看纪要」查询最近一场，长纪要可发送 `/会议 纪要 第2页`。内部会议 ID、证据段号及复核记录均保留在本机。

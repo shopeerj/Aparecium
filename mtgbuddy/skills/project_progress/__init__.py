@@ -1,0 +1,388 @@
+"""Confirm project scope before using meeting, material or query skills."""
+import hashlib
+import json
+import re
+import unicodedata
+from dataclasses import dataclass
+from uuid import uuid4
+
+from ...storage import encode, enqueue, now, trace
+from ..meeting_notes import detail_text
+from .materials import MaterialError, material_link
+
+
+_INTAKE_HINT = "要连续录入，可以说「接下来发的都归 项目名」。"
+QUERY_GUIDE = (
+    "查进展、待办和原话",
+    "- **进展和待办**　发「项目名：最新进展？」或「项目名：有哪些待办？」。\n"
+    "- **查原文**　发「项目名：查看原文 关键词」，可核对出处。",
+)
+
+
+def intake_guide(*, pdf, workspace, samples):
+    steps = [
+        "- **建项目**　发「新建项目 项目名」。",
+        "- **加材料**　发「项目名：备注」，或直接发材料再选项目（编号、全名或唯一关键词）。",
+    ]
+    if pdf:
+        steps.append("- **上传 PDF**　用私聊的文件按钮选 PDF，再选项目。同项目上传同名文件可更新。")
+    if workspace:
+        steps.append("- **导入链接**　发「项目名：链接」，可读取获准的 Google Docs、指定 Sheets 页签或 Drive 文字 PDF。"
+                     "再发同一链接可刷新。")
+    if pdf or workspace:
+        steps.append("- **查旧版**　发「项目名：查看历史原文 关键词」。")
+    if samples:
+        steps.append("- **导入样例纪要**　发「样例会议一」或「样例会议二」，再选项目。")
+    steps.append("- **连续录入**　发「接下来发的都归 项目名」，发「结束录入」退出。")
+    return "项目与材料", "\n".join(steps)
+
+
+_NAME = re.compile(r"[^:\r\n\t]{1,40}")
+_ZOOM_LINK = re.compile(r"https://(?:[\w-]+\.)?zoom\.us/(?:j|my)/", re.IGNORECASE)
+_OTHER_LINK = re.compile(r"https?://[^\s，。；〕»」]+")
+_QUERY = re.compile(
+    r"^(?:查看项目材料|最新进展|查看进展|查待办|有哪些待办|看看待办|查原文|查看原文|查看历史原文)"
+    r"|(?:[？?]|有什么进展|还有哪些待办|负责人是谁|什么时候上线|原话是什么)$"
+)
+_HISTORY_QUERY = re.compile(
+    r"^(?:(?:查看|看看|查询)(?:项目历史|历史安排|历史决定)|"
+    r"(?:之前|此前|原来|最初)(?:的)?(?:安排|计划|决定|结论)(?:是什么|是怎样的|怎么定的))"
+    r"[？?。]?$"
+)
+_THREAD_MINUTES = re.compile(r"^(?:线程纪要|(?:查看|生成|整理)线程纪要|总结(?:当前|这条)?线程)[？?。]?$")
+_GROUP_BIND = re.compile(r"绑定群聊(?:\s+(.+))?")
+
+
+def _is_query(text):
+    return _QUERY.search(text) or _HISTORY_QUERY.fullmatch(text) or _THREAD_MINUTES.fullmatch(text)
+
+
+@dataclass(frozen=True)
+class SelectedMeeting:
+    project_id: str
+    url: str
+    pending_id: int = None
+    created_project: bool = False
+
+
+def _key(text):
+    return unicodedata.normalize("NFKC", text).strip().casefold()
+
+
+def _name(text):
+    return text.strip().strip("「」『』“”\"").strip()
+
+
+def _project(db, owner, name):
+    return db.execute(
+        "SELECT id, name FROM projects WHERE owner=? AND name_key=?", (owner, _key(name)),
+    ).fetchone()
+
+
+def _matches(projects, target):
+    target = _key(_name(target))
+    if not target:
+        return []
+    exact = [project for project in projects if project["name_key"] == target]
+    return exact or [project for project in projects if target in project["name_key"]]
+
+
+def _choices(db, owner, chat, projects, pending=None, *, message=""):
+    shown = projects[:20]
+    if pending:
+        db.execute(
+            """INSERT INTO project_chat_context(owner,chat,pending_id,choices) VALUES (?, ?, ?, ?)
+               ON CONFLICT(owner,chat) DO UPDATE SET pending_id=excluded.pending_id, choices=excluded.choices""",
+            (owner, chat, pending["id"], encode([project["id"] for project in shown])),
+        )
+    heading = "**这条消息归哪个项目？**" if pending else "**你的项目**"
+    lines = [heading]
+    if message:
+        lines.append(message)
+    if shown:
+        lines.append("\n".join(
+            f"{index}. {detail_text(project['name'])}" for index, project in enumerate(shown, 1)
+        ))
+        if pending:
+            lines.append("回复编号、项目全名或唯一关键词。" + (
+                f"列表展示前 {len(shown)} 个项目，其余项目可用名字选择。" if len(projects) > len(shown) else ""
+            ))
+    lines.append("请发送「新建项目 项目名」。" if not shown else "也可以发送「新建项目 项目名」。")
+    lines.append(_INTAKE_HINT)
+    return "\n\n".join(lines)
+
+
+def _scoped_input(text, projects):
+    """Return an explicit project selector and the content it refers to."""
+    call = re.search(r"(?:放进|归入|归到|归档到)\s*(.+?)[。；，\s]*(?=https://)", text) if "代听" in text else None
+    if call:
+        return call[1].strip(), text
+    explicit = re.fullmatch(r"(?:记到|记在|加到)\s*(.+?)[。；，：:]\s*(.+)", text, re.DOTALL)
+    if explicit:
+        return explicit[1], explicit[2]
+    prefix = re.fullmatch(r"([^:：]+)[:：]\s*(.+)", text, re.DOTALL)
+    if prefix and _matches(projects, prefix[1]):
+        return prefix[1], prefix[2]
+    parts = text.split(None, 1)
+    if len(parts) == 2:
+        # Prefer the full name when it contains spaces, then allow a unique keyword.
+        for project in sorted(projects, key=lambda row: len(row["name"]), reverse=True):
+            name = project["name"]
+            if _key(text[:len(name)]) == project["name_key"] and text[len(name):len(name) + 1].isspace():
+                return name, text[len(name):].strip()
+        if _matches(projects, parts[0]):
+            return parts[0], parts[1]
+    return None, text
+
+
+def route(db, event, text, zoom_urls, *, research_enabled=False, tracking_enabled=False, workspace_import=None,
+          thread_sync=None, group_sync=None):
+    owner, chat = event["sender"], event["chat"]
+    projects = db.execute(
+        "SELECT id, name, name_key FROM projects WHERE owner=? ORDER BY name_key", (owner,),
+    ).fetchall()
+    by_id = {project["id"]: project for project in projects}
+    pending = db.execute(
+        "SELECT * FROM project_pending WHERE owner=? AND chat=? ORDER BY id LIMIT 1", (owner, chat),
+    ).fetchone()
+    context = db.execute(
+        "SELECT * FROM project_chat_context WHERE owner=? AND chat=?", (owner, chat),
+    ).fetchone()
+    received_at = event.get("occurred_at") or now()
+
+    def choices(candidates=projects, *, message=""):
+        return _choices(db, owner, chat, candidates, pending, message=message)
+
+    def use(project, content, event_id, waiting=None):
+        return _use(
+            db, project, content, event_id, zoom_urls,
+            pending_id=waiting["id"] if waiting else None,
+            received_at=(waiting["received_at"] or received_at) if waiting else received_at,
+            research_chat=chat if research_enabled else None, tracking_chat=chat if tracking_enabled else None,
+            workspace_import=workspace_import, thread_sync=thread_sync, group_sync=group_sync, owner=owner,
+        )
+
+    if text in ("我的项目", "查看项目"):
+        return choices()
+    if text == "取消这条":
+        if not pending:
+            return "当前没有待选项目的消息。"
+        db.execute("DELETE FROM project_pending WHERE id=?", (pending["id"],))
+        trace(db, None, "project_selection", "pass", "pending_cancelled")
+        return "已取消最早一条待选项目的消息。"
+    if text in ("结束录入", "结束连续录入", "停止连续录入"):
+        db.execute("UPDATE project_chat_context SET active_project=NULL WHERE owner=? AND chat=?", (owner, chat))
+        trace(db, None, "project_selection", "pass", "continuous_intake_ended")
+        return "已结束连续录入。之后可在消息里写明项目，或发完再选择。"
+
+    continuous = re.fullmatch(r"(?:接下来发的都归(?:到)?|切换录入到)\s*(.+)", text)
+    if continuous:
+        matches = _matches(projects, continuous[1].rstrip("。！"))
+        if len(matches) != 1:
+            return choices(matches or projects, message="请用完整项目名开启连续录入。")
+        project = matches[0]
+        db.execute(
+            """INSERT INTO project_chat_context(owner,chat,active_project) VALUES (?, ?, ?)
+               ON CONFLICT(owner,chat) DO UPDATE SET active_project=excluded.active_project""",
+            (owner, chat, project["id"]),
+        )
+        trace(db, None, "project_selection", "pass", "continuous_intake_started")
+        return (f"接下来未写项目的材料会归入「{detail_text(project['name'])}」。"
+                "可以说「结束录入」，或指定另一个项目。")
+
+    rename = re.fullmatch(r"项目改名\s+([^：:]+)[：:]\s*(.+)", text)
+    if rename:
+        previous, name = (_name(value) for value in rename.groups())
+        project = _project(db, owner, previous)
+        if not project:
+            return "找不到要改名的项目。发送「查看项目」可核对名称。"
+        conflicting = _project(db, owner, name)
+        if not _NAME.fullmatch(_key(name)) or (conflicting and conflicting["id"] != project["id"]):
+            return "请使用 1 至 40 个字且未被使用的项目名，项目名内请省略冒号。"
+        db.execute("UPDATE projects SET name=?, name_key=? WHERE id=?", (name, _key(name), project["id"]))
+        trace(db, None, "project_selection", "pass", "project_renamed")
+        return f"项目已改名为「{detail_text(name)}」。"
+
+    create = re.fullmatch(r"新建项目\s+(.+)", text) or re.fullmatch(r"新建\s*「([^」]+)」(?:，?这场归它[。]?)?", text)
+    if create:
+        name = _name(create[1])
+        if not _NAME.fullmatch(_key(name)):
+            return "请使用 1 至 40 个字的项目名，项目名内请省略冒号。"
+        if _project(db, owner, name):
+            return f"已有同名项目。可发送「选择项目 {detail_text(name)}」。"
+        db.execute("INSERT INTO projects VALUES (?, ?, ?, ?)", (uuid4().hex, owner, name, _key(name)))
+        project = _project(db, owner, name)
+        trace(db, None, "project_selection", "pass", "project_created")
+        if pending:
+            result = use(project, pending["content"], pending["event_id"], pending)
+            if isinstance(result, SelectedMeeting):
+                return SelectedMeeting(result.project_id, result.url, result.pending_id, created_project=True)
+            return f"已创建「{detail_text(name)}」。" + (f"\n\n{result}" if result else "")
+        return f"已创建「{detail_text(name)}」。可以直接发材料，再选择归属。\n\n{_INTAKE_HINT}"
+    if text in ("新建项目", "选择项目"):
+        return f"请在「{text}」后写上项目名称。"
+
+    selection = re.fullmatch(r"选择项目\s+(.+)", text)
+    target = _name(selection[1]) if selection else text
+    number = re.fullmatch(r"#?([0-9]{1,4})", _key(target))
+    if pending and number:
+        snapshot = json.loads(context["choices"]) if context and context["pending_id"] == pending["id"] else []
+        index = int(number[1]) - 1
+        project = by_id.get(snapshot[index]) if 0 <= index < len(snapshot) else None
+        if not project:
+            return choices(message="这个编号没有对应当前这条消息，请按下方列表选择。")
+        return use(project, pending["content"], pending["event_id"], pending)
+
+    # Prefer explicit inline scope over treating the next message as a selection.
+    scope, content = _scoped_input(text, projects)
+    thread_project = event.get("thread_project")
+    if thread_sync and thread_project and thread_sync.is_binding(text):
+        scope, content = thread_project, text
+    if thread_sync and (error := thread_sync.binding_error(content)):
+        return error
+    if not group_sync and _GROUP_BIND.fullmatch(content):
+        return "当前私聊尚未启用群聊绑定。"
+    if pending and (scope is None or _matches(projects, target)):
+        matches = _matches(projects, target)
+        if len(matches) > 1:
+            return choices(matches, message="找到多个匹配项目，请回复编号或全名。")
+        if len(matches) == 1:
+            return use(matches[0], pending["content"], pending["event_id"], pending)
+    if selection:
+        return choices(message="当前没有这项选择。可用「项目名：内容」直接提交。")
+    if scope is not None:
+        matches = _matches(projects, scope)
+        if len(matches) == 1:
+            return use(matches[0], content, event["id"])
+    elif (context and context["active_project"] in by_id and not _is_query(content)
+          and not (thread_sync and thread_sync.is_binding(content)) and not _GROUP_BIND.fullmatch(content)):
+        return use(by_id[context["active_project"]], content, event["id"])
+
+    db.execute(
+        "INSERT INTO project_pending(event_id,owner,chat,content,received_at) VALUES (?, ?, ?, ?, ?)",
+        (event["id"], owner, chat, content, received_at),
+    )
+    trace(db, None, "project_selection", "warn", "awaiting_project")
+    if pending:
+        return "已暂存这条消息。请先处理上一条待归属消息。\n\n" + choices()
+    pending = db.execute("SELECT id FROM project_pending WHERE event_id=?", (event["id"],)).fetchone()
+    candidates = _matches(projects, scope) if scope else projects
+    if thread_sync and thread_sync.is_binding(content):
+        message = "请为这个 SeaTalk 线程选择归属项目。"
+        if thread_project:
+            message = (f"「{detail_text(thread_project)}」匹配到多个项目，请选择归属。" if candidates else
+                       f"没有找到「{detail_text(thread_project)}」，可选择已有项目或新建项目。")
+    elif _GROUP_BIND.fullmatch(content):
+        message = "请为本轮获准读取的 SeaTalk 群选择项目。"
+    elif event.get("pdf"):
+        message = f"收到 PDF「{detail_text(event['pdf']['filename'])}」。选定项目后，我会读取并归档。"
+    else:
+        message = "已暂存这条消息。选定项目后，我会继续处理。"
+    return choices(candidates or projects, message=message)
+
+
+def _use(db, project, content, event_id, zoom_urls, *, pending_id=None, received_at,
+         research_chat=None, tracking_chat=None, workspace_import=None, thread_sync=None, group_sync=None, owner=None):
+    if thread_sync and owner == thread_sync.owner:
+        response = thread_sync.command(db, content, event_id, project=project)
+        if response is not None:
+            if pending_id is not None:
+                db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
+            return response
+    if _GROUP_BIND.fullmatch(content) or (group_sync and group_sync.manages(content)):
+        if pending_id is not None:
+            db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
+        return group_sync.command(db, content, project=project) if group_sync else "当前私聊尚未启用群聊绑定。"
+    if content in zoom_urls:
+        return SelectedMeeting(project["id"], content, pending_id)
+    zoom_links = [link.rstrip(")]") for link in _OTHER_LINK.findall(content) if _ZOOM_LINK.match(link)]
+    if zoom_links and (content.strip() == zoom_links[0] or re.search(r"代听|参会", content)):
+        if len(zoom_links) == 1 and zoom_links[0] in zoom_urls:
+            return SelectedMeeting(project["id"], zoom_links[0], pending_id)
+        trace(db, None, "project_selection", "fail", "zoom_invite_not_in_trial")
+        if pending_id is not None:
+            db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
+        return "请发一条已获准联调的 Zoom 邀请。"
+    if pending_id is not None:
+        db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
+    name = detail_text(project["name"])
+    trace(db, None, "project_selection", "pass", "project_confirmed")
+    if _THREAD_MINUTES.fullmatch(content):
+        if not thread_sync or not tracking_chat:
+            return "当前私聊尚未启用线程纪要。"
+        enqueue(db, f"thread-minutes:{event_id}", "project_thread_minutes",
+                payload={"project_id": project["id"], "chat": tracking_chat})
+        return f"正在整理「{name}」已同步的线程消息。"
+    upload = None
+    if workspace_import and workspace_import.download_pdf:
+        upload = db.execute("SELECT filename FROM project_uploads WHERE event_id=?", (event_id,)).fetchone()
+    if workspace_import and (upload or content.startswith("刷新材料") or _OTHER_LINK.search(content)):
+        try:
+            if upload:
+                source = "seatalk-pdf:" + hashlib.sha256(_key(upload["filename"]).encode()).hexdigest()
+            elif workspace_import.reader:
+                _, _, source, _ = material_link(content, versioned=True)
+            else:
+                raise MaterialError("本次可通过私聊文件按钮上传 PDF。")
+        except MaterialError as error:
+            trace(db, None, "project_material", "warn", "unsupported_material_link")
+            return str(error)
+        db.execute(
+            "INSERT INTO project_materials VALUES (?, ?, 'link', ?, ?)",
+            (event_id, project["id"], source, received_at),
+        )
+        enqueue(db, f"project-read:{event_id}", "project_read", payload={"event_id": event_id, "chat": tracking_chat})
+        trace(db, None, "project_material", "pass", "pdf_upload_registered" if upload else "workspace_link_registered")
+        kind = "PDF 附件" if upload else "材料链接"
+        return f"已收到「{name}」的{kind}。读取后会在这里告诉你结果。"
+    if _is_query(content):
+        if (tracking_chat or research_chat) and content != "查看项目材料":
+            enqueue(db, f"project-answer:{event_id}", "project_answer", payload={
+                "project_id": project["id"], "chat": tracking_chat or research_chat, "question": content,
+            })
+            return f"正在核对「{name}」的项目材料。"
+        return _material_counts(db, project["id"], name, workspace=workspace_import is not None)
+    kind = "link" if _OTHER_LINK.search(content) else "note"
+    db.execute(
+        "INSERT INTO project_materials VALUES (?, ?, ?, ?, ?)",
+        (event_id, project["id"], kind, content, received_at),
+    )
+    trace(db, None, "project_material", "pass", "link_registered" if kind == "link" else "note_recorded")
+    if kind == "link":
+        if research_chat:
+            enqueue(db, f"project-read:{event_id}", "project_read", payload={"event_id": event_id, "chat": research_chat})
+        return f"已为「{name}」登记材料链接，等待读取原文。"
+    if tracking_chat:
+        enqueue(db, f"project-note:{event_id}", "project_index", payload={"event_id": event_id, "chat": tracking_chat})
+        return None
+    return f"已将这条文字记录到「{name}」。"
+
+
+def workspace_counts(db, project_id):
+    return db.execute(
+        """SELECT COUNT(*), COUNT(r.state), COUNT(CASE WHEN r.state='failed' THEN 1 END)
+           FROM project_materials AS m LEFT JOIN project_material_reads AS r ON r.event_id=m.event_id
+           WHERE m.project_id=? AND m.kind='link' AND m.rowid=(
+               SELECT MAX(v.rowid) FROM project_materials AS v
+               WHERE v.project_id=m.project_id AND v.kind='link' AND v.content=m.content)""",
+        (project_id,),
+    ).fetchone()
+
+
+def _material_counts(db, project_id, name, *, workspace=False):
+    materials = dict(db.execute(
+        "SELECT kind, COUNT(*) FROM project_materials WHERE project_id=? GROUP BY kind", (project_id,),
+    ))
+    minutes = db.execute("SELECT COUNT(notes) FROM meetings WHERE project_id=?", (project_id,)).fetchone()[0]
+    base = f"**{name}｜项目材料**\n\n已记录 {materials.get('note', 0)} 条文字、{minutes} 份纪要，"
+    if workspace:
+        total, tried, failures = workspace_counts(db, project_id)
+        return base + f"最近读取成功 {tried - failures} 份，待处理 {total - tried} 份，读取失败 {failures} 份。"
+    counts = dict(db.execute(
+        """SELECT r.state, COUNT(*) FROM project_material_reads AS r JOIN project_materials AS m
+           ON m.event_id=r.event_id WHERE m.project_id=? GROUP BY r.state""", (project_id,),
+    ))
+    waiting = materials.get("link", 0) - sum(counts.values())
+    if counts:
+        return base + f"已读取 {counts.get('read', 0)} 份，待处理 {waiting} 份，读取失败 {counts.get('failed', 0)} 份。"
+    return base + f"另有 {waiting} 条链接待读取。"
