@@ -14,10 +14,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from mtgbuddy.recall import load_recall_profile
-from mtgbuddy.seatalk_keychain import app_secret
+from mtgbuddy.recall import RecallClient, RecallError, load_recall_profile
+from mtgbuddy.seatalk_keychain import app_secret, recall_key
+from mtgbuddy.seatalk_setup import receive_local_credentials
+from mtgbuddy.team_credit import TeamCredit
 from mtgbuddy.skills.project_progress.groups import GroupSync
 from mtgbuddy.skills.project_progress.threads import ThreadSync
+from mtgbuddy.team_pilot import check_private_dispatch, load_private_users, private_member_bindings
 
 
 LABEL = "com.mtgbuddy.aparecium"
@@ -69,9 +72,11 @@ def preflight(executable, options):
     if not state.is_dir() or state.stat().st_mode & 0o077:
         raise ValueError("本机项目目录缺失，或目录权限不是本人专用。")
     inbox = Path(options["--seatalk-state-dir"]) / "workflow.sqlite3"
+    users = load_private_users(Path(options["--private-users"] or "")) if "--private-users" in options else ()
     with sqlite3.connect(inbox.as_uri() + "?mode=ro", uri=True) as db:
         owner = db.execute("SELECT employee_code FROM seatalk_owner WHERE app_id=?",
                            (options["--app-id"],)).fetchone()
+        bound_members = private_member_bindings(db, options["--app-id"], users)
     if not owner:
         raise ValueError("Aparecium 缺少已验证的私聊归属。")
     route = json.loads(Path(options["--thread-route"]).read_text())
@@ -84,8 +89,15 @@ def preflight(executable, options):
     if options.get("--group-profile"):
         group_profile = json.loads(Path(options["--group-profile"]).read_text())
         GroupSync(owner[0], group_profile, None)
-    if "--recall-profile" in options:
-        load_recall_profile(Path(options["--recall-profile"] or ""))
+    approval = load_recall_profile(Path(options["--recall-profile"] or ""))[0] if "--recall-profile" in options else None
+    shared = "--team-recall" in options
+    if shared:
+        if approval or "--sample-meetings" in options:
+            raise ValueError("团队代听不能与样例或单场授权同时开启。")
+        TeamCredit(state)
+        RecallClient(recall_key(options["--keychain-helper"], options["--app-id"])).check()
+    check_private_dispatch(state, owner[0], {user for user in users if "@" not in user} | bound_members.keys(),
+                           approval, shared=shared)
     if "--pdf-uploads" in options:
         result = subprocess.run([executable, "-c", "import pypdf"], capture_output=True, timeout=15, check=False)
         if result.returncode:
@@ -116,8 +128,10 @@ def wait_for_connection(state, previous_pid=None):
 
 def main():
     parser = argparse.ArgumentParser(description="启动、关闭、重启或查看本机 Aparecium 服务")
-    parser.add_argument("action", choices=("start", "stop", "restart", "status"))
-    action = parser.parse_args().action
+    parser.add_argument("action", choices=("start", "stop", "restart", "status", "setup-recall"))
+    parser.add_argument("--initial-cents", type=int, help="首次启用团队代听时确认的可用美分")
+    args = parser.parse_args()
+    action = args.action
     try:
         if action == "stop":
             launch("disable", SERVICE)
@@ -129,6 +143,20 @@ def main():
             return
         executable, options = profile()
         state = Path(options["--state-dir"])
+        if action == "setup-recall":
+            helper, app_id = options["--keychain-helper"], options["--app-id"]
+            if not Path(helper).with_name("mtgbuddy-recall-keychain").is_file():
+                raise ValueError("请先编译 Recall 钥匙串工具。")
+            if not state.is_dir() or state.stat().st_mode & 0o077:
+                raise ValueError("本机项目目录须由本人独占。")
+            TeamCredit(state, initial_cents=args.initial_cents)
+            key = receive_local_credentials(app_id, team_recall=True)
+            RecallClient(key).check()
+            recall_key(helper, app_id, store=key)
+            if recall_key(helper, app_id) != key:
+                raise ValueError("未能验证存入钥匙串的 Recall 凭据。")
+            print("东京区只读验证通过，Recall 凭据已存入钥匙串。")
+            return
         running = pid()
         if action == "status":
             if connected(state, running):
@@ -144,7 +172,7 @@ def main():
         if not loaded:
             launch("bootstrap", DOMAIN, str(PLIST))
         wait_for_connection(state, running if action == "restart" else None)
-    except (OSError, ValueError, TypeError, IndexError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, RecallError, TypeError, IndexError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"{error}\n")
 
 

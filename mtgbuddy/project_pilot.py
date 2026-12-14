@@ -53,9 +53,10 @@ class ProjectReplies:
 class ProjectPilot(SeaTalkSmoke):
     def __init__(self, inbox_path, state_dir, config, codex_executable, *, sample_meetings=False,
                  client=None, model=None, workspace_reader=None, pdf_uploads=None, thread_link=None, thread_read=False,
-                 thread_route=None, group_profile=None, recall=None, recall_approval=None):
-        if (recall is None) != (recall_approval is None) or (recall and sample_meetings):
-            raise ValueError("use a separate resident Recall profile with one approved link and no sample meetings")
+                 thread_route=None, group_profile=None, recall=None, recall_approval=None, team_credit=None):
+        if ((recall_approval is not None) + (team_credit is not None) != int(recall is not None)
+                or (recall and sample_meetings)):
+            raise ValueError("real Recall requires one dispatch policy and no sample meetings")
         super().__init__(inbox_path, config, client=client)
         with self.store.connect() as db:
             binding = db.execute("SELECT employee_code FROM seatalk_owner WHERE app_id=?",
@@ -63,6 +64,8 @@ class ProjectPilot(SeaTalkSmoke):
         if not binding or (config.employee_code and config.employee_code != binding["employee_code"]):
             raise ValueError("project pilot requires the previously verified SeaTalk owner binding")
         self.owner = binding["employee_code"]
+        if recall_approval and recall_approval.employee_code not in ("", self.owner):
+            raise ValueError("Recall approval belongs to a different private chat")
         self.samples = frozenset(SAMPLE_MEETINGS) if sample_meetings else frozenset()
         self.pdf_uploads = None if pdf_uploads is None else frozenset(pdf_uploads)
         self.workflow_store = Store(state_dir / "workflow.sqlite3", automatic_notes=True)
@@ -84,13 +87,14 @@ class ProjectPilot(SeaTalkSmoke):
         ) if thread_link else None
         self.group_sync = GroupSync(self.owner, group_profile, self.client.group_page) if group_profile is not None else None
         self.workspace = str(state_dir.resolve())
-        services = (RecallServices(receipts, recall, self.client, self.owner, shop_agent_recording=True)
+        services = (RecallServices(receipts, recall, self.client, self.owner, shop_agent_recording=True,
+                                   team_credit=team_credit)
                     if recall else ProjectReplies(self.client, self.owner, receipts, self.samples))
         capture_links = frozenset((recall_approval.url,)) if recall_approval else self.samples
         self.workflow = MeetingWorkflow(
             self.workflow_store, services,
             Binding(self.owner, self.owner, capture_links, automatic_note_delivery=True, sample_capture=sample_meetings,
-                    shop_agent_recording=recall is not None, recall_approval=recall_approval),
+                    shop_agent_recording=recall is not None, recall_approval=recall_approval, team_credit=team_credit),
             tracker.model if not sample_meetings else None,
             projects=True, project_tracker=tracker, workspace_import=workspace, thread_sync=self.thread_sync,
             group_sync=self.group_sync, show_meeting_help=not sample_meetings,
@@ -101,7 +105,9 @@ class ProjectPilot(SeaTalkSmoke):
         if employee_code != self.owner:
             return 200, ACK, False
         activities = []
-        if not self.samples:
+        if self.workflow.binding.team_credit:
+            activities.append("直接发 Zoom 链接，再选一个项目。我会静音代听，会后把纪要发回这里。")
+        elif not self.samples:
             activities.append("发来获准代听的 Zoom 链接，我会在会后把纪要发回这里。")
         activities.append("把项目材料或备注发给我，随时可以查进展和待办。")
         if self.pdf_uploads is not None:

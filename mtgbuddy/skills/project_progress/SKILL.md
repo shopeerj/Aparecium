@@ -5,6 +5,8 @@ description: Read authorized materials and answer project questions with quotes 
 
 # Project progress
 
+Index finalized meetings before the single private delivery. Pass project status and conflicts to the meeting renderer. Suppress the separate archive digest for meetings, including failed interpretations and retries. Continue acknowledging private notes and manual imports independently.
+
 Use the owner-confirmed project ID to select meeting notes, private notes and explicitly linked materials. Save extracted text with its source title, location and any author or timestamp supplied by the provider. Report materials still awaiting a read or whose read failed.
 
 For each answer, cite a literal quote at its stored location. Distinguish current decisions from earlier drafts and proposals. For unresolved conflicts, cite the competing statements with their times and authors when available. Mark missing dates and authors as unknown. Keep internal identifiers out of private replies.

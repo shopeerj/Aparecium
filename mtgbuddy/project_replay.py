@@ -129,7 +129,8 @@ def replay_project(path):
         chat(port, "second-invite", f"帮我代听这场发布准备会，会后放进 Atlas。 {ZOOM_URL}")
         check(len(workflow.services.receipts("dispatch")) == 2, "the explicitly scoped second invitation did not dispatch")
         notice = close(port, "样例会议二")
-        check("出现不同口径" in notice, "new conflict missing from archive receipt")
+        check("出现不同口径" in notice and "项目归档" not in notice,
+              "the single meeting result should include a conflict alert without an archive digest")
         chat(port, "stop-intake", "结束录入")
         prompt = chat(port, "unscoped-question", "到底什么时候上线？")
         check("1. Atlas 支付灰度" in prompt and "2. Orion 结算优化" in prompt, "wrong project options")

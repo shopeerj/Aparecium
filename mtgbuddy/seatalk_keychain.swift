@@ -5,9 +5,16 @@ let args = CommandLine.arguments
 guard args.count == 3, ["read", "write"].contains(args[1]), !args[2].isEmpty else {
     exit(2)
 }
+#if RECALL
+let service = "com.mtgbuddy.aparecium.recall.tokyo"
+let label = "Aparecium · Recall Tokyo API Key"
+#else
+let service = "com.mtgbuddy.aparecium.seatalk"
+let label = "Aparecium · SeaTalk App Secret"
+#endif
 let key: [String: Any] = [
     kSecClass as String: kSecClassGenericPassword,
-    kSecAttrService as String: "com.mtgbuddy.aparecium.seatalk",
+    kSecAttrService as String: service,
     kSecAttrAccount as String: args[2]
 ]
 
@@ -18,7 +25,7 @@ if args[1] == "write" {
     status = SecItemUpdate(key as CFDictionary, [kSecValueData as String: secret] as CFDictionary)
     if status == errSecItemNotFound {
         var item = key
-        item[kSecAttrLabel as String] = "Aparecium · SeaTalk App Secret"
+        item[kSecAttrLabel as String] = label
         item[kSecValueData as String] = secret
         status = SecItemAdd(item as CFDictionary, nil)
     }

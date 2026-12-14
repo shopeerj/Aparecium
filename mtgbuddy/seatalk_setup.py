@@ -3,12 +3,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from secrets import token_urlsafe
 from urllib.parse import parse_qs
 
-from .recall import zoom_url
+from .recall import zoom_invitation
 from .seatalk import SeaTalkConfig
 
 
 def receive_local_credentials(app_id: str, *, seconds: int = 600, trial: bool = False, workspace: bool = False,
-                              websocket: bool = False, recall_only: bool = False):
+                              websocket: bool = False, recall_only: bool = False, team_recall: bool = False):
     """Accept setup credentials exactly once through a separate loopback listener."""
     route = "/" + token_urlsafe(24)
     credentials = None
@@ -27,6 +27,10 @@ def receive_local_credentials(app_id: str, *, seconds: int = 600, trial: bool = 
                      + signing_field + trial_fields + workspace_field)
     if recall_only:
         instructions = "Key 只交给本机，用于 Aparecium 的这一场 Zoom 测试。"
+    if team_recall:
+        title = "Aparecium 团队代听"
+        instructions = "验证东京区连接后，密钥将保存到这台 Mac 的钥匙串，仅供本机常驻服务使用。"
+        secret_fields = recall_field
 
     class SetupHandler(BaseHTTPRequestHandler):
         timeout = 5
@@ -75,12 +79,19 @@ def receive_local_credentials(app_id: str, *, seconds: int = 600, trial: bool = 
                 if not 1 <= length <= 8192:
                     raise ValueError
                 fields = parse_qs(self.rfile.read(length).decode(), strict_parsing=True)
+                if team_recall:
+                    key, = fields["recall_key"]
+                    if not key or not key.isascii() or not key.isprintable() or " " in key:
+                        raise ValueError
+                    credentials = key
+                    self._respond(200, "已交给本机。请查看本机服务的连接检查结果。")
+                    return
                 if recall_only:
                     key, = fields["recall_key"]
                     invitation, = fields["zoom_url"]
                     if not key or any(char.isspace() for char in key):
                         raise ValueError
-                    credentials = key, zoom_url(invitation.strip())
+                    credentials = key, zoom_invitation(invitation.strip())
                     self._respond(200, "已收到。Aparecium 正在检查东京区连通性。")
                     return
                 app_secret, = fields["app_secret"]
@@ -94,7 +105,7 @@ def receive_local_credentials(app_id: str, *, seconds: int = 600, trial: bool = 
                     invitation, = fields["zoom_url"]
                     if not key or any(char.isspace() for char in key):
                         raise ValueError
-                    credentials = config, key, zoom_url(invitation.strip())
+                    credentials = config, key, zoom_invitation(invitation.strip())
                 elif workspace:
                     token, = fields["google_token"]
                     if not token or any(char.isspace() for char in token):

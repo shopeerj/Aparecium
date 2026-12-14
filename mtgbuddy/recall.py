@@ -1,4 +1,4 @@
-"""The Tokyo Recall adapter for one explicitly approved Zoom trial."""
+"""Tokyo Recall adapter for private team meetings and single-session tests."""
 import json
 import math
 import os
@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.client import HTTPSConnection, HTTPException
 from secrets import token_urlsafe
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
 from .storage import encode
@@ -22,6 +22,9 @@ HOST_APPROVAL_WAIT_SECONDS = 45
 MAX_HOST_APPROVAL_WAIT_SECONDS = 120
 HOST_APPROVAL_CAPTURE_SECONDS = 60
 S3_HOST = re.compile(r"(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com")
+ZOOM_HOST = re.compile(r"(?:[a-z0-9-]{1,63}\.)*zoom\.us(?::443)?", re.ASCII | re.IGNORECASE)
+PERSONAL_ROOM = re.compile(r"/my/[a-zA-Z][a-zA-Z0-9.]{4,39}/?")
+EMBEDDED_PASSWORD = re.compile(r"pwd=[A-Za-z0-9._~%+=/-]+")
 
 
 class RecallError(Exception):
@@ -35,6 +38,7 @@ class RecallApproval:
     id: str
     url: str
     until: datetime
+    employee_code: str = ""
 
     def allows(self, url):
         return url == self.url and datetime.now(timezone.utc) < self.until
@@ -52,27 +56,78 @@ def load_recall_profile(path):
         until = datetime.fromisoformat(data["dispatch_before"].replace("Z", "+00:00"))
         if until.utcoffset() is None:
             raise ValueError
-        approval = RecallApproval(identifier, zoom_url(data["zoom_url"]), until)
-        return approval, RecallClient(data["api_key"], recording_limit_seconds=data.get("recording_limit_seconds"))
+        employee_code = data.get("employee_code", "")
+        if "employee_code" in data and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", employee_code):
+            raise ValueError
+        link = zoom_invitation(data["zoom_url"])
+        client = RecallClient(data["api_key"], recording_limit_seconds=data.get("recording_limit_seconds"))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise ValueError("请提供本人可读的 Recall 授权配置，包含有效的单场派会批准与凭据。") from None
+    return RecallApproval(identifier, resolve_zoom_invitation(link), until, employee_code), client
+
+
+def zoom_invitation(value: str, *, numeric_only=False) -> str:
+    """Validate a user-supplied invite without fetching the room or following links."""
+    if not isinstance(value, str) or len(value) > 1024 or re.search(r"[\s\x00-\x1f\x7f\\#]", value):
+        raise ValueError("请检查 Zoom 参会链接。")
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        raise ValueError("请检查 Zoom 参会链接。") from None
+    if url.scheme == "https" and ZOOM_HOST.fullmatch(url.netloc) and len(url.hostname) <= 253:
+        if re.fullmatch(r"/j/[0-9]{9,11}", url.path):
+            return value
+        if not numeric_only and PERSONAL_ROOM.fullmatch(url.path):
+            if not url.query or EMBEDDED_PASSWORD.fullmatch(url.query):
+                return value
+    raise ValueError("请发 Zoom 会议邀请或个人会议室链接。")
 
 
 def zoom_url(value: str) -> str:
+    """Only numeric meeting URLs may reach Recall and Zoom recording callbacks."""
+    return zoom_invitation(value, numeric_only=True)
+
+
+def is_personal_room(value: str) -> bool:
+    if "/my/" not in value:
+        return False
     try:
-        url = urlsplit(value)
-        valid = (
-            url.scheme == "https" and url.hostname is not None
-            and (url.hostname == "zoom.us" or url.hostname.endswith(".zoom.us"))
-            and url.username is None and url.password is None and url.port in (None, 443)
-            and re.fullmatch(r"/j/[0-9]{9,11}", url.path) and not url.fragment
-            and len(value) <= 1024 and not re.search(r"\s", value)
-        )
+        return urlsplit(zoom_invitation(value)).path.startswith("/my/")
     except ValueError:
-        valid = False
-    if not valid:
-        raise ValueError("需要一条 Zoom 参会链接（https://…zoom.us/j/…）")
-    return value
+        return False
+
+
+def resolve_zoom_invitation(value: str) -> str:
+    source = urlsplit(zoom_invitation(value))
+    if not PERSONAL_ROOM.fullmatch(source.path):
+        return value
+    connection = HTTPSConnection(source.hostname, timeout=4)
+    try:
+        # Request only the public alias. Neither passcodes nor cookies go to this endpoint.
+        connection.request("GET", source.path.rstrip("/"), headers={"Accept": "text/html"})
+        response = connection.getresponse()
+        location = response.getheader("Location")
+        if response.status == 429 or response.status >= 500:
+            raise ValueError("Zoom 暂时无法响应，请稍后重试或直接发完整参会链接。")
+        if response.status not in (301, 302, 303, 307, 308) or not location:
+            raise ValueError("Zoom 未返回会议号。请改发会议邀请中的完整参会链接。")
+    except (OSError, HTTPException):
+        raise ValueError("暂时无法核对 Zoom 个人会议室。请稍后重试，或直接发完整参会链接。") from None
+    finally:
+        connection.close()
+    # Do not navigate to the destination. Accept only a direct Zoom join URL.
+    try:
+        target = urlsplit(zoom_url(urljoin(value, location)))
+        query = source.query
+        for parameter in target.query.split("&"):
+            if not parameter or parameter.startswith(("_x_zm_rtaid=", "_x_zm_rhtaid=")):
+                continue
+            if not EMBEDDED_PASSWORD.fullmatch(parameter) or (query and parameter != query):
+                raise ValueError
+            query = parameter
+        return zoom_url(target._replace(query=query).geturl())
+    except ValueError:
+        raise ValueError("无法核对个人会议室的参会链接。请改发 Zoom 邀请中的完整链接。") from None
 
 
 def provider_id(value) -> str:
@@ -125,7 +180,8 @@ class RecallClient:
             "Content-Type": "application/json",
         }, 1_000_000)
 
-    def create(self, url, *, join_token_url=None, host_approval=False, shop_agent_recording=False):
+    def create(self, url, *, join_token_url=None, host_approval=False, shop_agent_recording=False,
+               credit_limit_seconds=None, bot_name=None):
         if sum((host_approval, shop_agent_recording, join_token_url is not None)) > 1:
             raise ValueError("only one Zoom recording mode is allowed")
         bounded = host_approval or shop_agent_recording
@@ -134,7 +190,7 @@ class RecallClient:
             del recording_config["start_recording_on"]
         payload = {
             "meeting_url": zoom_url(url),
-            "bot_name": "Aparecium · Meeting notes",
+            "bot_name": bot_name or "Aparecium · Meeting notes",
             "automatic_leave": {
                 "waiting_room_timeout": HOST_APPROVAL_WAITING_ROOM_SECONDS if bounded else 120,
                 "in_call_not_recording_timeout": self.approval_wait_seconds if bounded else 120,
@@ -145,6 +201,12 @@ class RecallClient:
         }
         if self.recording_limit_seconds is not None:
             payload["automatic_leave"]["in_call_recording_timeout"] = self.recording_limit_seconds
+        if credit_limit_seconds is not None:
+            if type(credit_limit_seconds) is not int or credit_limit_seconds <= 0:
+                raise ValueError("invalid team recording limit")
+            payload["automatic_leave"]["in_call_recording_timeout"] = min(
+                credit_limit_seconds, self.recording_limit_seconds or credit_limit_seconds)
+            payload["automatic_leave"]["noone_joined_timeout"] = HOST_APPROVAL_WAITING_ROOM_SECONDS
         if join_token_url is not None:
             payload["zoom"] = {"join_token_url": join_token_url}
         result = self._api("POST", "", payload)

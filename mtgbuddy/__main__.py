@@ -2,22 +2,25 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 
 from .dry_run import replay, workflow_for
-from .project_pilot import ProjectPilot
 from .project_replay import replay_project
 from .recall import (
     CAPTURE_SECONDS, HOST_APPROVAL_CAPTURE_SECONDS, HOST_APPROVAL_WAIT_SECONDS,
     MAX_HOST_APPROVAL_WAIT_SECONDS, RecallClient, RecallError, load_recall_profile,
 )
 from .seatalk import SeaTalkClient, SeaTalkConfig, SeaTalkError, SeaTalkHandler, SeaTalkSmoke
-from .seatalk_keychain import app_secret as keychain_app_secret
+from .seatalk_keychain import app_secret as keychain_app_secret, recall_key
 from .seatalk_setup import receive_local_credentials
 from .seatalk_socket import ConnectionRejected, serve as serve_socket
 from .skills.project_progress.materials import WorkspaceReader, material_link
+from .team_pilot import TeamPilot, load_private_users, resident_lock
+from .team_credit import TeamCredit
 from .thread_replay import replay_threads
 from .trial import LiveTrial
 from .webhooks import Handler, running_server
@@ -26,6 +29,11 @@ from .zoom_oauth import DEFAULT_CREDENTIALS, ZoomError, ZoomOAuth, authorize_for
 
 
 def main():
+    with ExitStack() as resources:
+        run(resources)
+
+
+def run(resources):
     parser = argparse.ArgumentParser(description="mtgbuddy local meeting assistant")
     commands = parser.add_subparsers(dest="command", required=True)
     dry_run = commands.add_parser("dry-run", help="Run the local HTTP replay")
@@ -45,7 +53,7 @@ def main():
     live.add_argument("--state-dir", type=Path, default=Path(".local/seatalk-live"))
     live.add_argument("--port", type=int, default=8766)
     live.add_argument("--configure-app", metavar="APP_ID", help="Collect credentials through a one-use local page")
-    pilot = commands.add_parser("project-seatalk", help="Run the project pilot for the verified SeaTalk owner")
+    pilot = commands.add_parser("project-seatalk", help="Run the project pilot for the verified owner and approved users")
     pilot.add_argument("--state-dir", type=Path, default=Path(".local/project-seatalk-live"))
     pilot.add_argument("--seatalk-state-dir", type=Path, default=Path(".local/seatalk-live"))
     pilot.add_argument("--port", type=int, default=8766)
@@ -55,16 +63,21 @@ def main():
     pilot.add_argument("--keychain-helper", type=Path, default=Path(".local/bin/mtgbuddy-seatalk-keychain"),
                        help="Path to the native macOS Keychain helper")
     pilot.add_argument("--codex-executable", type=Path, help="Absolute Codex CLI path for login services")
+    pilot.add_argument("--private-users", type=Path, metavar="EMPLOYEE_LIST",
+                       help="Local JSON list of employee emails or codes allowed to use private chat")
     pilot.add_argument("--sample-meetings", action="store_true", help="Accept the two known sample transcripts in this directory")
-    pilot.add_argument("--recall-profile", type=Path, metavar="ONE_MEETING_APPROVAL",
-                       help="Permit one approved Zoom dispatch from the resident owner chat")
+    dispatch = pilot.add_mutually_exclusive_group()
+    dispatch.add_argument("--recall-profile", type=Path, metavar="ONE_MEETING_APPROVAL",
+                          help="Permit one approved Zoom dispatch for its specified user or the verified owner")
+    dispatch.add_argument("--team-recall", action="store_true",
+                          help="Use the existing prepaid team ledger and macOS Keychain for private Zoom requests")
     workspace_mode = pilot.add_mutually_exclusive_group()
     workspace_mode.add_argument("--sample-materials", action="store_true", help="Use three synthetic Atlas files")
     workspace_mode.add_argument("--workspace-materials", action="store_true", help="Use an authorized Google access token")
     pilot.add_argument("--workspace-allow-link", action="append", metavar="LINK",
                        help="Read only this Google file or Sheets tab. Repeat to allow each test file")
     pilot.add_argument("--pdf-uploads", nargs="*", metavar="NAME",
-                       help="Accept PDF attachments in the owner chat, optionally limited by exact filenames")
+                       help="Accept PDF attachments in approved private chats, optionally limited by exact filenames")
     pilot.add_argument("--thread-sync", metavar="ROOT_LINK", help="Allow only this SeaTalk thread root link")
     pilot.add_argument("--thread-route", type=Path, metavar="VERIFIED_ROUTE",
                        help="Use the verified callback group and thread IDs for the allowed root link")
@@ -208,8 +221,10 @@ def main():
         if not executable:
             parser.error("the signed-in company Codex CLI is required")
         try:
-            if args.recall_profile and args.sample_meetings:
+            if (args.recall_profile or args.team_recall) and args.sample_meetings:
                 raise ValueError("use separate state for real Recall and sample meetings")
+            if args.team_recall and not (args.websocket and args.app_id):
+                raise ValueError("--team-recall requires the configured SeaTalk WebSocket service")
             approval, recall = load_recall_profile(args.recall_profile) if args.recall_profile else (None, None)
             if args.workspace_allow_link and not args.workspace_materials:
                 raise ValueError("--workspace-allow-link requires --workspace-materials")
@@ -220,6 +235,12 @@ def main():
             args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             if args.state_dir.stat().st_mode & 0o077:
                 raise ValueError("project state directory must be private (mode 0700)")
+            resources.enter_context(resident_lock(args.state_dir))
+            credit = None
+            if args.team_recall:
+                credit = TeamCredit(args.state_dir)
+                recall = RecallClient(recall_key(args.keychain_helper, args.app_id))
+            private_users = load_private_users(args.private_users) if args.private_users else ()
             if args.workspace_materials and args.sample_meetings:
                 raise ValueError("use a separate directory for the real Workspace pilot")
             links = args.workspace_allow_link
@@ -269,11 +290,12 @@ def main():
                     raise ValueError("could not read the approved SeaTalk group profile") from None
                 if not isinstance(group_profile, dict):
                     raise ValueError("the approved SeaTalk group profile must be an object")
-            workflow = ProjectPilot(args.seatalk_state_dir / "workflow.sqlite3", args.state_dir, config,
-                                    executable, sample_meetings=args.sample_meetings, workspace_reader=google,
-                                    pdf_uploads=args.pdf_uploads, thread_link=args.thread_sync, thread_read=args.thread_read,
-                                    thread_route=route, group_profile=group_profile, recall=recall, recall_approval=approval)
-        except (ValueError, SeaTalkError) as error:
+            workflow = TeamPilot(args.seatalk_state_dir / "workflow.sqlite3", args.state_dir, config,
+                                 executable, private_users=private_users, sample_meetings=args.sample_meetings,
+                                 workspace_reader=google, pdf_uploads=args.pdf_uploads, thread_link=args.thread_sync,
+                                 thread_read=args.thread_read, thread_route=route, group_profile=group_profile,
+                                 recall=recall, recall_approval=approval, team_credit=credit)
+        except (OSError, ValueError, sqlite3.Error, SeaTalkError) as error:
             parser.error(str(error))
         if args.websocket:
             try:

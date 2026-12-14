@@ -33,13 +33,14 @@ def intake_guide(*, pdf, workspace, samples):
         steps.append("- **查旧版**　发「项目名：查看历史原文 关键词」。")
     if samples:
         steps.append("- **导入样例纪要**　发「样例会议一」或「样例会议二」，再选项目。")
+    steps.append("- **跳过消息**　选项目时，发「取消这条」可跳过当前消息。")
     steps.append("- **连续录入**　发「接下来发的都归 项目名」，发「结束录入」退出。")
     return "项目与材料", "\n".join(steps)
 
 
 _NAME = re.compile(r"[^:\r\n\t]{1,40}")
-_ZOOM_LINK = re.compile(r"https://(?:[\w-]+\.)?zoom\.us/(?:j|my)/", re.IGNORECASE)
-_OTHER_LINK = re.compile(r"https?://[^\s，。；〕»」]+")
+_ZOOM_LINK = re.compile(r"https?://(?:[\w-]+\.)*zoom\.us(?::443)?/(?:j|my)/", re.IGNORECASE)
+_OTHER_LINK = re.compile(r"https?://[^\s，。；〕»」]+", re.IGNORECASE)
 _QUERY = re.compile(
     r"^(?:查看项目材料|最新进展|查看进展|查待办|有哪些待办|看看待办|查原文|查看原文|查看历史原文)"
     r"|(?:[？?]|有什么进展|还有哪些待办|负责人是谁|什么时候上线|原话是什么)$"
@@ -61,7 +62,6 @@ def _is_query(text):
 class SelectedMeeting:
     project_id: str
     url: str
-    pending_id: int = None
     created_project: bool = False
 
 
@@ -71,6 +71,42 @@ def _key(text):
 
 def _name(text):
     return text.strip().strip("「」『』“”\"").strip()
+
+
+def _project_command(text):
+    # A copied guide command can include its delimiters. Keep literal notes intact.
+    if len(text) >= 2 and text[0] + text[-1] in ("「」", "『』", "“”", '""'):
+        inner = text[1:-1].strip()
+        if (inner in ("取消这条", "结束录入", "我的项目", "查看项目")
+                or re.match(r"^(?:新建项目|选择项目)(?:\s|[：:]|$)|^接下来发的都归", inner)):
+            return inner
+    return text
+
+
+def _meeting_request(content, zoom_urls):
+    if content in zoom_urls:
+        return content
+    links = [link.rstrip(")]）”") for link in _OTHER_LINK.findall(content) if _ZOOM_LINK.match(link)]
+    if not links:
+        return None
+    if len(links) > 1:
+        return ""
+    if content.strip(" \t\r\n「」“”()（）[]。") == links[0] or re.search(r"代听|参会", content):
+        return links[0]
+    return None
+
+
+def _pending_label(db, pending):
+    upload = db.execute("SELECT filename FROM project_uploads WHERE event_id=?", (pending["event_id"],)).fetchone()
+    if upload:
+        return f"PDF「{detail_text(upload['filename'])}」"
+    content = pending["content"]
+    if _meeting_request(content, ()) is not None:
+        return "Zoom 会议邀请"
+    if _OTHER_LINK.search(content):
+        return "含链接的消息"
+    preview = " ".join(content.split())
+    return f"「{detail_text(preview[:36])}{'…' if len(preview) > 36 else ''}」"
 
 
 def _project(db, owner, name):
@@ -108,8 +144,27 @@ def _choices(db, owner, chat, projects, pending=None, *, message=""):
                 f"列表展示前 {len(shown)} 个项目，其余项目可用名字选择。" if len(projects) > len(shown) else ""
             ))
     lines.append("请发送「新建项目 项目名」。" if not shown else "也可以发送「新建项目 项目名」。")
+    if pending:
+        lines.append("发「取消这条」可跳过当前消息。")
     lines.append(_INTAKE_HINT)
     return "\n\n".join(lines)
+
+
+def next_choice(db, event):
+    """Show the new head once after consuming a selection, including cancellation."""
+    owner, chat = event["sender"], event["chat"]
+    pending = db.execute(
+        """SELECT p.* FROM project_pending p JOIN project_chat_context c
+           ON c.owner=p.owner AND c.chat=p.chat
+           WHERE p.owner=? AND p.chat=? AND c.pending_id IS NULL ORDER BY p.id LIMIT 1""", (owner, chat),
+    ).fetchone()
+    if not pending:
+        return
+    projects = db.execute("SELECT id,name FROM projects WHERE owner=? ORDER BY name_key", (owner,)).fetchall()
+    message = _choices(db, owner, chat, projects, pending, message=f"请为下一条消息选择项目。\n{_pending_label(db, pending)}")
+    enqueue(db, f"next-choice:{event['id']}", "send", payload={
+        "chat": chat, "text": message, "pending_event": pending["event_id"],
+    })
 
 
 def _scoped_input(text, projects):
@@ -135,8 +190,9 @@ def _scoped_input(text, projects):
     return None, text
 
 
-def route(db, event, text, zoom_urls, *, research_enabled=False, tracking_enabled=False, workspace_import=None,
+def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, tracking_enabled=False, workspace_import=None,
           thread_sync=None, group_sync=None):
+    text = _project_command(text)
     owner, chat = event["sender"], event["chat"]
     projects = db.execute(
         "SELECT id, name, name_key FROM projects WHERE owner=? ORDER BY name_key", (owner,),
@@ -203,28 +259,32 @@ def route(db, event, text, zoom_urls, *, research_enabled=False, tracking_enable
         trace(db, None, "project_selection", "pass", "project_renamed")
         return f"项目已改名为「{detail_text(name)}」。"
 
-    create = re.fullmatch(r"新建项目\s+(.+)", text) or re.fullmatch(r"新建\s*「([^」]+)」(?:，?这场归它[。]?)?", text)
+    create = re.fullmatch(r"新建项目(?:\s*[：:]\s*|\s+)(.+)", text) or re.fullmatch(r"新建\s*「([^」]+)」(?:，?这场归它[。]?)?", text)
     if create:
         name = _name(create[1])
         if not _NAME.fullmatch(_key(name)):
             return "请使用 1 至 40 个字的项目名，项目名内请省略冒号。"
         if _project(db, owner, name):
-            return f"已有同名项目。可发送「选择项目 {detail_text(name)}」。"
+            if pending:
+                return choices(message=f"「{detail_text(name)}」已存在。请确认这条消息的归属。")
+            return f"「{detail_text(name)}」已存在。可直接发「{detail_text(name)}：内容」。"
         db.execute("INSERT INTO projects VALUES (?, ?, ?, ?)", (uuid4().hex, owner, name, _key(name)))
         project = _project(db, owner, name)
         trace(db, None, "project_selection", "pass", "project_created")
         if pending:
             result = use(project, pending["content"], pending["event_id"], pending)
             if isinstance(result, SelectedMeeting):
-                return SelectedMeeting(result.project_id, result.url, result.pending_id, created_project=True)
+                return SelectedMeeting(result.project_id, result.url, created_project=True)
             return f"已创建「{detail_text(name)}」。" + (f"\n\n{result}" if result else "")
         return f"已创建「{detail_text(name)}」。可以直接发材料，再选择归属。\n\n{_INTAKE_HINT}"
     if text in ("新建项目", "选择项目"):
         return f"请在「{text}」后写上项目名称。"
 
-    selection = re.fullmatch(r"选择项目\s+(.+)", text)
+    selection = re.fullmatch(r"选择项目(?:\s*[：:]\s*|\s+)(.+)", text)
     target = _name(selection[1]) if selection else text
-    number = re.fullmatch(r"#?([0-9]{1,4})", _key(target))
+    number = re.fullmatch(r"#?([0-9]{1,4})", _key(_name(target)))
+    if number and not pending and (selection or not context or not context["active_project"]):
+        return "当前没有待选项目的消息。请直接发送材料或会议邀请。"
     if pending and number:
         snapshot = json.loads(context["choices"]) if context and context["pending_id"] == pending["id"] else []
         index = int(number[1]) - 1
@@ -258,16 +318,33 @@ def route(db, event, text, zoom_urls, *, research_enabled=False, tracking_enable
           and not (thread_sync and thread_sync.is_binding(content)) and not _GROUP_BIND.fullmatch(content)):
         return use(by_id[context["active_project"]], content, event["id"])
 
+    invitation = _meeting_request(content, zoom_urls)
+    if invitation is not None:
+        invitation, problem = check_meeting(db, invitation)
+        if problem:
+            if invitation:
+                db.execute("DELETE FROM project_pending WHERE owner=? AND chat=? AND content=?",
+                           (owner, chat, invitation))
+            return problem
+        if db.execute("SELECT 1 FROM project_pending WHERE owner=? AND chat=? AND content=?",
+                      (owner, chat, invitation)).fetchone():
+            trace(db, None, "project_selection", "pass", "duplicate_pending_invitation")
+            return choices(message=f"这场会议已在等待选择项目。\n当前待处理的是 {_pending_label(db, pending)}。")
+        content = invitation
     db.execute(
         "INSERT INTO project_pending(event_id,owner,chat,content,received_at) VALUES (?, ?, ?, ?, ?)",
         (event["id"], owner, chat, content, received_at),
     )
     trace(db, None, "project_selection", "warn", "awaiting_project")
     if pending:
-        return "已暂存这条消息。请先处理上一条待归属消息。\n\n" + choices()
-    pending = db.execute("SELECT id FROM project_pending WHERE event_id=?", (event["id"],)).fetchone()
+        return choices(message=f"新消息已暂存。请先为以下消息选择项目。\n{_pending_label(db, pending)}")
+    pending = db.execute("SELECT * FROM project_pending WHERE event_id=?", (event["id"],)).fetchone()
     candidates = _matches(projects, scope) if scope else projects
-    if thread_sync and thread_sync.is_binding(content):
+    if invitation in zoom_urls and not _ZOOM_LINK.match(invitation):
+        message = "收到样例会议。选定项目后，我会整理纪要。"
+    elif invitation is not None:
+        message = "收到 Zoom 会议邀请。选定项目后，我会申请入会。"
+    elif thread_sync and thread_sync.is_binding(content):
         message = "请为这个 SeaTalk 线程选择归属项目。"
         if thread_project:
             message = (f"「{detail_text(thread_project)}」匹配到多个项目，请选择归属。" if candidates else
@@ -283,28 +360,17 @@ def route(db, event, text, zoom_urls, *, research_enabled=False, tracking_enable
 
 def _use(db, project, content, event_id, zoom_urls, *, pending_id=None, received_at,
          research_chat=None, tracking_chat=None, workspace_import=None, thread_sync=None, group_sync=None, owner=None):
+    if pending_id is not None:
+        db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
     if thread_sync and owner == thread_sync.owner:
         response = thread_sync.command(db, content, event_id, project=project)
         if response is not None:
-            if pending_id is not None:
-                db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
             return response
     if _GROUP_BIND.fullmatch(content) or (group_sync and group_sync.manages(content)):
-        if pending_id is not None:
-            db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
         return group_sync.command(db, content, project=project) if group_sync else "当前私聊尚未启用群聊绑定。"
-    if content in zoom_urls:
-        return SelectedMeeting(project["id"], content, pending_id)
-    zoom_links = [link.rstrip(")]") for link in _OTHER_LINK.findall(content) if _ZOOM_LINK.match(link)]
-    if zoom_links and (content.strip() == zoom_links[0] or re.search(r"代听|参会", content)):
-        if len(zoom_links) == 1 and zoom_links[0] in zoom_urls:
-            return SelectedMeeting(project["id"], zoom_links[0], pending_id)
-        trace(db, None, "project_selection", "fail", "zoom_invite_not_in_trial")
-        if pending_id is not None:
-            db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
-        return "请发一条已获准联调的 Zoom 邀请。"
-    if pending_id is not None:
-        db.execute("DELETE FROM project_pending WHERE id=?", (pending_id,))
+    invitation = _meeting_request(content, zoom_urls)
+    if invitation is not None:
+        return SelectedMeeting(project["id"], invitation)
     name = detail_text(project["name"])
     trace(db, None, "project_selection", "pass", "project_confirmed")
     if _THREAD_MINUTES.fullmatch(content):

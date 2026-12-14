@@ -15,11 +15,16 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from mtgbuddy.recall import CAPTURE_SECONDS, HOST, RecallApproval, RecallClient, RecallError
+from mtgbuddy.recall import (
+    CAPTURE_SECONDS, HOST, RecallApproval, RecallClient, RecallError, load_recall_profile, resolve_zoom_invitation,
+)
 from mtgbuddy.project_pilot import ProjectPilot
 from mtgbuddy.project_replay import FixtureProjectModel
 from mtgbuddy.seatalk import ACK, SeaTalkClient, SeaTalkConfig
+from mtgbuddy.skills.meeting_notes import prepare_draft, validate_draft
 from mtgbuddy.storage import encode
+from mtgbuddy.team_pilot import TeamPilot, load_private_users, resident_lock
+from mtgbuddy.team_credit import TeamCredit, DEFAULT_RECORDING_SECONDS
 from mtgbuddy.trial import LiveTrial, START_COMMAND
 from mtgbuddy.zoom_oauth import ZoomError
 
@@ -28,6 +33,7 @@ BOT_ID = "f3315245-159a-48c1-8be0-94513979d0b9"
 RECORDING_ID = "314c9a44-032b-438b-b451-7b5b1e1b44c3"
 TRANSCRIPT_ID = "df3172c4-d22c-4c7c-900f-295d03e9ac80"
 URL = "https://zoom.us/j/12345678901?pwd=fixture"
+ROOM = "https://example.zoom.us/my/meeting.example"
 DOWNLOAD = "https://recallai-example.s3.ap-northeast-1.amazonaws.com/transcript?signature=fixture"
 APP = SeaTalkConfig("trial-app", "trial-owner", "app-fixture", "sign-fixture")
 SIGNING_KEY = b"recall-signing-fixture-key"
@@ -74,12 +80,16 @@ class LiveTrialTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.calls = []
         self.messages = []
+        self.recipients = []
+        self.allowed_recipients = {APP.employee_code}
         self.message_tags = []
         self.model_calls = []
         self.status = "host_ended"
         self.create_failed = False
         self.send_failed = False
         self.recording_limit = CAPTURE_SECONDS
+        self.expected_zoom_url = URL
+        self.dispatched_names = []
         self.resident_completed_at = datetime.now(timezone.utc)
         self.approval_wait = 45
         self.recording_oauth = None
@@ -134,7 +144,8 @@ class LiveTrialTests(unittest.TestCase):
                     raise RecallError("transport_error", transient=True)
                 return None
             self.assertEqual(path, "/api/v1/bot/")
-            self.assertEqual(payload["meeting_url"], URL)
+            self.assertEqual(payload["meeting_url"], self.expected_zoom_url)
+            self.dispatched_names.append(payload["bot_name"])
             if self.recording_limit is None:
                 self.assertNotIn("in_call_recording_timeout", payload["automatic_leave"])
             else:
@@ -226,7 +237,7 @@ class LiveTrialTests(unittest.TestCase):
         if path == "/auth/app_access_token":
             return 200, {"code": 0, "app_access_token": "fixture", "expire": 120}
         self.assertEqual(path, "/messaging/v2/single_chat")
-        self.assertEqual(body["employee_code"], APP.employee_code)
+        self.assertIn(body["employee_code"], self.allowed_recipients)
         self.assertEqual(token, "fixture")
         tagged = body["message"]
         self.message_tags.append(tagged["tag"])
@@ -239,6 +250,7 @@ class LiveTrialTests(unittest.TestCase):
             self.assertEqual(tagged["text"]["format"], 1)
             message = tagged["text"]["content"]
         self.messages.append(message)
+        self.recipients.append(body["employee_code"])
         if self.send_failed and "｜会议纪要" in message:
             raise TimeoutError
         return 200, {"code": 0}
@@ -544,10 +556,10 @@ class LiveTrialTests(unittest.TestCase):
         self.service.reissue_incomplete_notes()
         self.drain()
         self.assertEqual(self.model_calls, ["items", "issues"])
-        self.assertIn("补发完整纪要", self.messages[-1])
+        self.assertIn("｜会议纪要", self.messages[-1])
         self.assertIn("试点今天开始", self.messages[-1])
         self.assertEqual(sum(method == "POST" and path == "/api/v1/bot/" for _, method, path in self.calls), 1)
-        self.assertEqual(sum("补发完整纪要" in message for message in self.messages), 1)
+        self.assertEqual(sum("｜会议纪要" in message for message in self.messages), 1)
 
     def test_owner_can_retry_flagged_notes_from_private_chat(self):
         with patch.object(self.service.workflow.notes, "generate", return_value={"invalid": True}):
@@ -555,13 +567,131 @@ class LiveTrialTests(unittest.TestCase):
             self.drain()
         self.assertIn("发送「重试纪要」", self.messages[-1])
         self.assertFalse(self.send("foreign-retry", "重试纪要", owner="someone-else")[2])
+        before = len(self.messages)
         self.assertTrue(self.send("retry", "重试纪要")[2])
         self.assertFalse(self.send("retry", "重试纪要")[2])
         self.drain()
-        self.assertIn("已开始用本场转录", self.messages[-2])
-        self.assertIn("补发完整纪要", self.messages[-1])
+        self.assertEqual(len(self.messages) - before, 1)
+        self.assertIn("｜会议纪要", self.messages[-1])
         self.assertEqual(self.model_calls, ["items", "issues"])
         self.assertEqual(sum(method == "POST" and path == "/api/v1/bot/" for _, method, path in self.calls), 1)
+
+    def test_exact_quote_recovery_and_unverified_fields_are_independent(self):
+        segment = {"id": "T0001", "text": "数 据 到 齐 后 核 对。下 午 同 步。金额 1 2 元。复 查，复 查。"}
+        item = {"kind": "action", "text": "下周一核对数据", "segment_id": segment["id"],
+                "quote": "数据到齐后核对", "owner": "小林", "due": "下周一", "depends_on": "数据到齐", "status": "待执行"}
+        draft, changes, issues = prepare_draft({"title": "数据核对", "items": [item]}, [segment])
+        self.assertFalse(issues)
+        validate_draft(draft, [segment])
+        cleaned, = draft["items"]
+        self.assertIsNone(cleaned["due"])
+        self.assertIsNone(cleaned["owner"])
+        self.assertEqual(cleaned["text"], "核对数据")
+        self.assertEqual(cleaned["quote"], "数 据 到 齐 后 核 对")
+        self.assertEqual(cleaned["depends_on"], "数据到齐")
+        self.assertIn("quote_spacing_restored", changes)
+        self.assertEqual(item["due"], "下周一")
+        bad = [dict(item, quote=q) for q in ("金额 12 元", "复查", "无此内容", "下午同步！")]
+        bad.append(dict(item, segment_id="unknown"))
+        draft, _, issues = prepare_draft({"title": "数据核对", "items": [item, *bad]}, [segment])
+        self.assertEqual(len(issues), len(bad))
+        self.assertEqual(draft["items"], [cleaned])
+
+    def test_single_card_after_revision_and_failed_project_interpretation(self):
+        self.service = self.new_team((), credit=TeamCredit(self.root / "team", initial_cents=471))
+        worker = self.service.primary
+        self.send("create", "新建项目 Atlas")
+        self.drain()
+        self.status = "waiting_room"
+        self.send("invite", "Atlas：" + URL)
+        self.drain()
+        before = len(self.messages)
+        good = {"kind":"action", "text":"核对试点", "quote":"试 点 今 天 开 始", "segment_id":"T0001",
+                "owner": None, "due": "周五", "depends_on":None, "status":"待执行"}
+        draft = {"title": "试点", "items": [good]}
+        with patch.object(worker.workflow.notes, "generate", side_effect=[
+                {"title":"试点", "items":[good, dict(good,quote="捏造的发言")]}, draft]), \
+             patch.object(worker.workflow.notes, "review", return_value=[]), \
+             patch.object(worker.workflow.project_tracker.model, "interpret_project", side_effect=TimeoutError):
+            self.status = "host_ended"
+            worker.recall_poller.next_poll = 0
+            self.drain()
+        results = [msg for msg in self.messages[before:] if "已开始录制" not in msg]
+        self.assertEqual(len(results),1)
+        text, = results
+        self.assertEqual(self.message_tags[-1],"interactive_message")
+        for part in ("01｜会议背景", "02｜关键结论", "03｜待确认问题", "04｜行动项",
+                     "预计完成时间 待确认", "项目进展暂未更新", "项目　Atlas"):
+            self.assertIn(part,text)
+        for part in ("项目归档", "捏造的发言", "周五", "待复核"):
+            self.assertNotIn(part,text)
+        self.service = self.new_team((), credit=TeamCredit(self.root / "team"))
+        self.drain()
+        self.assertEqual(sum("｜会议纪要" in msg for msg in self.messages),1)
+
+    def test_empty_note_has_only_one_retry_result_without_archive_echo(self):
+        self.service = self.new_team((), credit=TeamCredit(self.root / "team", initial_cents=471))
+        worker = self.service.primary
+        self.send("create", "新建项目 Atlas")
+        self.drain()
+        worker.recall_poller.next_poll = 0
+        with patch.object(worker.workflow.notes, "generate", return_value={"invalid":True}):
+            self.send("invite", "Atlas：" + URL)
+            self.drain()
+        self.assertEqual(sum("待复核" in msg for msg in self.messages),1)
+        self.assertFalse(any("项目归档" in msg or "建议　" in msg for msg in self.messages))
+        before = len(self.messages)
+        self.send("retry", "重试纪要")
+        self.drain()
+        self.assertEqual(len(self.messages)-before,1)
+        self.assertIn("01｜会议背景",self.messages[-1])
+        self.assertIn("项目　Atlas",self.messages[-1])
+        with worker.workflow_store.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM project_sources WHERE state='indexed'").fetchone()[0],2)
+
+    def test_long_notes_push_only_first_page_and_remainder_is_still_queryable(self):
+        items = [{"kind": "decision", "text": f"第 {n} 项" + "试点" * 60, "segment_id": "T0001",
+                  "quote": "试点今天开始", "owner": None, "due": None, "depends_on": None}
+                 for n in range(18)]
+        with patch.object(self.service.workflow.notes, "generate", return_value={"title": "试点", "items": items}):
+            self.send("one")
+            self.drain()
+        self.assertEqual(sum("｜会议纪要" in message for message in self.messages), 1)
+        self.assertIn("第2页", self.messages[-1])
+        self.send("more", "/会议 纪要 第2页")
+        self.drain()
+        self.assertIn("第 2 页", self.messages[-1])
+        self.assertIn("第 17 项", self.messages[-1])
+
+    def test_verified_correction_enters_review_and_delivers_only_to_requester(self):
+        credit = TeamCredit(self.root / "team", initial_cents=471)
+        self.service = self.new_team(("second",), credit=credit)
+        worker = self.service.pilots["second"]
+        self.send("start", "新建项目 Atlas", owner="second")
+        self.send("invite", "Atlas：" + URL, owner="second")
+        with patch.object(worker.workflow.notes, "generate", return_value={"invalid": True}):
+            self.drain()
+        record = {"kind": "decision", "text": "试点今天开始", "segment_id": "T0001",
+                  "quote": "试点今天开始", "owner": None, "due": None, "depends_on": None}
+        candidate = {"title": "试点安排", "items": [record]}
+        before = len(self.messages)
+        with worker.workflow_store.connect(write=True) as db:
+            meeting = db.execute("SELECT * FROM meetings").fetchone()
+            with self.assertRaises(ValueError):
+                self.service.primary.workflow.reissue_notes(db, meeting, candidate=candidate)
+            with self.assertRaises(ValueError):
+                worker.workflow.reissue_notes(db, meeting, candidate=dict(candidate, items=[dict(record, due="周五")]))
+            worker.workflow.reissue_notes(db, meeting, candidate=candidate)
+        self.service = self.new_team(("second",), credit=credit)
+        self.drain()
+        self.assertEqual(self.model_calls, ["issues"])
+        self.assertEqual(self.recipients[before:], ["second"])
+        self.assertIn("试点安排｜会议纪要", self.messages[-1])
+        self.assertNotIn("待复核", self.messages[-1])
+        self.assertEqual(len(self.dispatched_names), 1)
+        with worker.workflow_store.connect() as db:
+            result = db.execute("SELECT note_revision,closed,quality FROM meetings").fetchone()
+            self.assertEqual(tuple(result), (2, 1, "reviewed"))
 
     def test_material_intake_stays_in_the_bound_private_chat(self):
         reader = SimpleNamespace(read=lambda text: {
@@ -629,7 +759,9 @@ class LiveTrialTests(unittest.TestCase):
         self.assertTrue(self.send("scope", "新建项目 Atlas")[2])
         self.drain()
         self.assertTrue(any("样例转录" in message for message in self.messages))
-        self.assertTrue(any("已归档" in message and "灰度方案会" in message for message in self.messages))
+        self.assertIn("项目　Atlas", self.messages[-1])
+        self.assertIn("灰度方案会", self.messages[-1])
+        self.assertFalse(any("项目归档" in message for message in self.messages))
         self.assertFalse(self.calls)
         with self.service.workflow_store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM project_sources WHERE state='indexed'").fetchone()[0], 1)
@@ -650,6 +782,10 @@ class LiveTrialTests(unittest.TestCase):
                     if approval else None),
             recall_approval=approval,
         )
+        self.stub_resident_model(service)
+        return service
+
+    def stub_resident_model(self, service):
         service.workflow.notes.run = self.codex
 
         def project_model(evidence, topics, *, attempt=None):
@@ -658,7 +794,565 @@ class LiveTrialTests(unittest.TestCase):
                     for ref, source in evidence.items() if "试点今天开始" in source["text"]]
 
         service.workflow.project_tracker.model.interpret_project = project_model
-        return service
+
+    def new_team(self, users, *, approval=None, file_transport=None, model=None, credit=None):
+        with self.service.store.connect(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO seatalk_owner VALUES (?, ?)", (APP.app_id, APP.employee_code))
+        self.allowed_recipients = {APP.employee_code, *users}
+        self.recording_limit = credit.max_seconds if credit else 120
+        self.shop_agent_recording = True
+        pilot = TeamPilot(
+            self.root / "inbox.sqlite3", self.root / "team", APP, "/fixture/codex", private_users=users,
+            client=SeaTalkClient(APP, self.seatalk, file_transport=file_transport), model=model, pdf_uploads=(),
+            recall=(RecallClient("recall-fixture", self.recall, recording_limit_seconds=None if credit else 120)
+                    if approval or credit else None),
+            recall_approval=approval, team_credit=credit,
+        )
+        if credit:
+            for member in pilot.pilots.values():
+                self.stub_resident_model(member)
+        if approval:
+            self.stub_resident_model(pilot.pilots[approval.employee_code or APP.employee_code])
+        return pilot
+
+    @patch("mtgbuddy.recall.HTTPSConnection")
+    def test_shared_credit_private_invite_selection_restart_and_archive(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 302
+        response.getheader.return_value = URL
+        credit = TeamCredit(self.root / "team", initial_cents=471)
+        employee = "employee-two"
+        self.service = self.new_team((employee,), credit=credit)
+        self.assertFalse(self.send("outsider-invite", URL, owner="outsider")[2])
+        self.send("member-help", "/help", owner=employee)
+        self.drain()
+        self.assertIn("团队共享额度", self.messages[-1])
+        self.assertNotIn("登记", self.messages[-1])
+        for who in (APP.employee_code, employee):
+            self.send("create-" + who, "新建项目 Atlas", owner=who)
+        self.drain()
+        self.send("first-personal", ROOM, owner=employee)
+        self.drain()
+        self.assertIn("选定项目", self.messages[-1])
+        self.send("duplicate-link", URL, owner=employee)
+        self.drain()
+        self.assertIn("已在等待", self.messages[-1])
+        self.assertFalse(self.calls)
+        self.status = "waiting_room"
+        self.send("select", "1", owner=employee)
+        self.drain()
+        self.assertEqual(connection.call_count, 1)
+        self.assertEqual(credit.quote(URL)[1], "room_in_use")
+        self.send("same-room", "Atlas：https://example.zoom.us/j/12345678901")
+        self.drain()
+        self.assertIn("不会重复加入", self.messages[-1])
+        self.assertNotIn(employee, self.messages[-1])
+        with self.assertRaisesRegex(ValueError, "尚未结清"):
+            self.new_team((), credit=credit)
+        self.service = self.new_team((employee,), credit=TeamCredit(self.root / "team"))
+        self.status = "host_ended"
+        self.drain()
+        member = self.service.pilots[employee]
+        member.recall_poller.next_poll = 0
+        self.drain()
+        self.assertEqual(credit.quote(URL), (DEFAULT_RECORDING_SECONDS, None))
+        self.send("member-quote", "Atlas：查看原文 试点今天开始", owner=employee)
+        self.drain()
+        self.assertIn("录制 00:00", self.messages[-1])
+        self.assertEqual(self.recipients[-1], employee)
+        self.assertEqual([who for who, text in zip(self.recipients, self.messages) if "｜会议纪要" in text], [employee])
+        self.assertFalse(any("pwd=" in text for text in self.messages))
+        self.assertEqual([p for _, method, p in self.calls if method == "POST"], ["/api/v1/bot/"])
+        with credit._connect() as db:
+            self.assertEqual(tuple(db.execute("SELECT spent,reason FROM dispatch").fetchone()),
+                             (120 * 50 + 90 * 15, "metered"))
+
+    def test_new_email_member_can_dispatch_but_not_repeat_after_network_failure(self):
+        credit = TeamCredit(self.root / "team", initial_cents=471)
+        employee = "member-two"
+        email = "member@example.test"
+        self.service = self.new_team((email,), credit=credit)
+        self.allowed_recipients.add(employee)
+        def deliver(key, text, address=email):
+            raw = encode({"app_id": APP.app_id, "event_type": "message_from_bot_subscriber", "event_id": key,
+                          "event": {"employee_code": employee, "email": address,
+                                    "message": {"tag": "text", "text": {"content": text}}}}).encode()
+            return self.service.receive(raw, APP.callback_signature(raw))
+        self.assertFalse(deliver("deny", URL, "intruder@example.test")[2])
+        self.assertTrue(deliver("start", "新建项目 Atlas")[2])
+        self.drain()
+        self.create_failed = True
+        self.assertTrue(deliver("invite", f"Atlas：{URL}")[2])
+        self.drain()
+        self.assertFalse(deliver("invite", f"Atlas：{URL}")[2])
+        self.service = self.new_team((email,), credit=TeamCredit(self.root / "team"))
+        self.allowed_recipients.add(employee)
+        deliver("repeat", URL)
+        self.drain()
+        self.assertEqual(credit.quote(URL)[1], "room_in_use")
+        self.assertEqual([p for _, method, p in self.calls if method == "POST"], ["/api/v1/bot/"])
+        self.assertEqual(self.dispatched_names, ["member's Aparecium Bot"])
+
+    def test_dispatch_name_uses_authenticated_email_per_private_chat_even_after_restart(self):
+        credit = TeamCredit(self.root / "team", initial_cents=471)
+        self.service = self.new_team(("alex.lee@example.test",), credit=credit)
+        self.allowed_recipients.add("employee-two")
+        def send_identity(who, email, event):
+            raw = encode({"app_id":APP.app_id, "event_type":"message_from_bot_subscriber", "event_id":event,
+                          "event":{"employee_code":who,"email":email,
+                                   "message":{"tag":"text","text":{"content":"新建项目 Atlas"}}}}).encode()
+            return self.service.receive(raw, APP.callback_signature(raw))[2]
+        self.assertTrue(send_identity(APP.employee_code, "owner.demo@example.test", "a"))
+        self.assertTrue(send_identity("employee-two", "alex.lee@example.test", "b"))
+        self.assertFalse(send_identity("employee-two", "other@example.test", "spoof"))
+        self.drain()
+        self.service = self.new_team(("alex.lee@example.test",), credit=TeamCredit(self.root / "team"))
+        self.allowed_recipients.add("employee-two")
+        self.status = "waiting_room"
+        self.send("owner-zoom", "Atlas：" + URL)
+        self.drain()
+        second_url = URL.replace("12345678901", "9876543210")
+        self.recording_limit, _ = credit.quote(second_url)
+        self.expected_zoom_url = second_url
+        self.service.receive_authenticated_event({"app_id":APP.app_id,"event_type":"message_from_bot_subscriber",
+            "event_id":"member-zoom","event":{"employee_code":"employee-two","email":"alex.lee@example.test",
+            "message":{"tag":"text","text":{"content":"Atlas："+second_url}}}})
+        self.drain()
+        self.assertEqual(self.dispatched_names, ["owner.demo's Aparecium Bot", "alex.lee's Aparecium Bot"])
+
+    def test_shared_credit_refusal_stops_everyone_and_never_queues_unpaid_invites(self):
+        credit = TeamCredit(self.root / "team", initial_cents=471)
+        self.service = self.new_team(("second",), credit=credit)
+        self.send("a", "新建项目 Atlas")
+        self.drain()
+        for index, link in enumerate((URL + "&zak=hidden", URL.replace("https:", "http:"), URL + " " + ROOM)):
+            self.send(f"bad-{index}", "Atlas：" + link)
+            self.drain()
+        self.assertFalse(self.calls)
+        with patch.object(self.service.team_recall, "create", side_effect=RecallError("http_402")) as create:
+            self.send("dispatch", f"Atlas：{URL}")
+            self.drain()
+            create.assert_called_once()
+            self.assertIn("团队代听额度不足", self.messages[-1])
+        self.service = self.new_team(("second",), credit=TeamCredit(self.root / "team"))
+        self.send("again", URL, owner="second")
+        self.drain()
+        self.assertIn("团队代听额度不足", self.messages[-1])
+        with self.service.pilots["second"].workflow_store.connect() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM project_pending").fetchone())
+        self.assertFalse(self.calls)
+
+    def test_prepaid_holds_never_double_spend_or_reset_on_restart(self):
+        credit = TeamCredit(self.root, initial_cents=471)
+        second = URL.replace("12345678901", "22222222222")
+        third = URL.replace("12345678901", "33333333333")
+        seconds, reason = credit.quote(URL, reserve_id="a")
+        self.assertIsNone(reason)
+        self.assertEqual(seconds, DEFAULT_RECORDING_SECONDS)
+        credit = TeamCredit(self.root)
+        later, reason = credit.quote(second, reserve_id="b")
+        self.assertIsNone(reason)
+        self.assertGreater(later, 0)
+        self.assertLess(later, seconds)
+        self.assertLessEqual((seconds + later) * 65 + 2 * 180 * 50, 471 * 3600)
+        self.assertEqual(credit.quote(third)[1], "credit_reserved")
+        credit.settle("a", {})
+        self.assertEqual(credit.quote(third)[1], "credit_reserved")
+        credit.reject("b", "http_400")
+        self.assertEqual(credit.quote(third), (later, None))
+        credit.settle("a", {"bot_active_seconds": 60, "transcription_seconds_estimate": 55})
+        self.assertEqual(credit.quote(third), (seconds, None))
+        with self.assertRaises(FileExistsError):
+            TeamCredit(self.root, initial_cents=471)
+
+    def test_team_plain_number_first_project_and_last_prepaid_minutes(self):
+        # Five cents cover the overhead and just over two minutes of recording.
+        credit = TeamCredit(self.root / "team", initial_cents=5)
+        self.service = self.new_team(("second",), credit=credit)
+        numeric = "https://example.zoom.us/j/1234567890"
+        self.send("invite-first", numeric, owner="second")
+        self.drain()
+        self.assertIn("新建项目", self.messages[-1])
+        self.assertFalse(self.calls)
+        self.status = "waiting_room"
+        self.recording_limit = (5 * 3600 - 180 * 50) // 65
+        self.expected_zoom_url = numeric
+        self.send("choose-new", "新建项目 2030 Atlas 演练", owner="second")
+        self.drain()
+        self.assertIn("最多可录制 2 分钟", self.messages[-1])
+        self.assertEqual([p for _, method, p in self.calls if method == "POST"], ["/api/v1/bot/"])
+        self.send("parallel-no-room", URL)
+        self.drain()
+        self.assertIn("预留", self.messages[-1])
+        self.service = self.new_team(("second",), credit=TeamCredit(self.root / "team"))
+        self.status = "host_ended"
+        self.drain()
+        member = self.service.pilots["second"]
+        member.recall_poller.next_poll = 0
+        self.drain()
+        self.send("next", numeric, owner="second")
+        self.drain()
+        self.assertIn("额度不足", self.messages[-1])
+        self.send("retained-notes", "查看纪要", owner="second")
+        self.drain()
+        self.assertIn("｜会议纪要", self.messages[-1])
+        self.assertEqual(self.recipients[-1], "second")
+        self.assertEqual([p for _, method, p in self.calls if method == "POST"], ["/api/v1/bot/"])
+
+    def test_team_private_chats_isolate_projects_pdf_quotes_and_pending_work(self):
+        employee = "employee-two"
+        fetched = []
+
+        def get_file(path, token, limit):
+            self.assertEqual(token, "fixture")
+            fetched.append(path)
+            return 200, fixture_pdf("member document evidence") if find_spec("pypdf") else b"%PDF-example"
+
+        with self.service.store.connect(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO seatalk_owner VALUES (?, ?)", (APP.app_id, APP.employee_code))
+        self.service = ProjectPilot(self.root / "inbox.sqlite3", self.root / "team", APP, "/fixture/codex",
+                                    client=SeaTalkClient(APP, self.seatalk), model=FixtureProjectModel())
+        self.send("existing-owner-project", "新建项目 Atlas")
+        self.drain()
+        with self.service.workflow_store.connect() as db:
+            prior_owner_project = db.execute("SELECT id FROM projects WHERE name='Atlas'").fetchone()["id"]
+        self.service = self.new_team((employee,), file_transport=get_file, model=FixtureProjectModel())
+
+        def send_file(event_id, user):
+            envelope = {"app_id": APP.app_id, "event_type": "message_from_bot_subscriber", "event_id": event_id,
+                        "event": {"employee_code": user, "message": {"tag": "file", "file": {
+                            "filename": "approved.pdf",
+                            "content": f"https://openapi.seatalk.io/messaging/v2/file/{event_id}",
+                        }}}}
+            raw = encode(envelope).encode()
+            return self.service.receive(raw, APP.callback_signature(raw))
+
+        for who in (APP.employee_code, employee):
+            welcome = {"app_id": APP.app_id, "event_type": "user_enter_chatroom_with_bot", "event_id": "first-enter",
+                       "event": {"employee_code": who}}
+            self.assertTrue(self.service.receive_authenticated_event(welcome)[2])
+            self.assertFalse(self.service.receive_authenticated_event(welcome)[2])
+            self.assertTrue(self.send("create-project", "新建项目 Atlas", owner=who)[2])
+            self.assertTrue(self.send("guide", "/help", owner=who)[2])
+        self.assertFalse(self.send("unknown", "/help", owner="outsider")[2])
+        self.assertEqual(self.send("forged", "新建项目 Vault", owner=employee, signed=False)[0], 401)
+        self.assertFalse(send_file("foreign-file", "outsider")[2])
+        self.drain()
+        self.assertEqual(set(self.recipients), {APP.employee_code, employee})
+        for who in (APP.employee_code, employee):
+            delivered = [text for recipient, text in zip(self.recipients, self.messages) if recipient == who]
+            self.assertEqual(sum("你好，我是 Aparecium" in text for text in delivered), 1)
+            self.assertTrue(any("会议代听与纪要" in text for text in delivered))
+
+        self.send("owner-note", "Atlas：我担心周五晚的值班覆盖不够")
+        parser = nullcontext() if find_spec("pypdf") else patch(
+            "mtgbuddy.skills.project_progress.materials._pdf_pages", return_value=[None, "member document evidence"])
+        with parser:
+            self.assertTrue(send_file("member-file", employee)[2])
+            self.assertFalse(send_file("member-file", employee)[2])
+            self.drain()
+            self.assertFalse(fetched)
+            self.send("pick-project", "Atlas", owner=employee)
+            self.drain()
+        self.assertEqual(fetched, ["/messaging/v2/file/member-file"])
+        for who, query, expected in (
+            (employee, "document evidence", "第 2 页"),
+            (APP.employee_code, "document evidence", "未找到"),
+            (employee, "值班覆盖", "未找到"),
+            (APP.employee_code, "值班覆盖", "我担心周五晚的值班覆盖不够"),
+        ):
+            self.send(f"lookup-{who}-{query}", f"Atlas：查看原文 {query}", owner=who)
+            self.drain()
+            self.assertEqual(self.recipients[-1], who)
+            self.assertIn(expected, self.messages[-1])
+        first = self.service.primary.workflow_store
+        second = self.service.pilots[employee].workflow_store
+        self.assertNotEqual(first.path, second.path)
+        with first.connect() as one, second.connect() as two:
+            query = "SELECT id,owner FROM projects WHERE name='Atlas'"
+            owner_project, member_project = one.execute(query).fetchone(), two.execute(query).fetchone()
+            self.assertEqual(owner_project["id"], prior_owner_project)
+            self.assertNotEqual(owner_project["id"], member_project["id"])
+            self.assertEqual(member_project["owner"], employee)
+
+        self.send("pending-help", "/help", owner=employee)
+        self.service = self.new_team((), model=FixtureProjectModel())
+        before = len(self.messages)
+        self.assertFalse(self.send("removed", "/help", owner=employee)[2])
+        self.drain()
+        self.assertEqual(len(self.messages), before)
+        self.send("owner-still-active", "Atlas：查看原文 值班覆盖")
+        self.drain()
+        self.assertIn("我担心周五晚的值班覆盖不够", self.messages[-1])
+        self.assertFalse(self.calls)
+
+    def test_member_repeating_personal_zoom_and_quoted_create_never_archives_a_command(self):
+        employee = "employee-two"
+        email = "member@example.test"
+        self.service = self.new_team((email,), model=FixtureProjectModel())
+        self.allowed_recipients.add(employee)
+
+        def chat(text):
+            before = len(self.messages)
+            raw = encode({
+                "event_id": f"member-{before}", "app_id": APP.app_id, "event_type": "message_from_bot_subscriber",
+                "event": {"employee_code": employee, "email": email,
+                          "message": {"tag": "text", "text": {"content": text}}},
+            }).encode()
+            self.assertTrue(self.service.receive(raw, APP.callback_signature(raw))[2])
+            self.drain()
+            self.assertEqual(self.recipients[before:], [employee])
+            self.assertNotIn("归哪个项目", self.messages[-1])
+            return self.messages[-1]
+
+        self.assertIn("尚未登记代听授权", chat(ROOM))
+        self.assertIn("已创建", chat("「新建项目 2030 Atlas 演练」"))
+        self.assertIn("已存在", chat("新建项目 2030 Atlas 演练"))
+        self.assertIn("个人会议室", chat(ROOM))
+        self.assertIn("没有待选项目", chat("1"))
+        self.assertIn("个人会议室", chat(ROOM))
+        self.assertIn("尚未登记代听授权", chat(URL))
+        self.assertIn("尚未登记代听授权", chat(f"2030 Atlas 演练：{URL}"))
+        with self.service.pilots[employee].workflow_store.connect() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT name FROM projects")], ["2030 Atlas 演练"])
+            for table in ("project_pending", "project_materials", "project_sources", "meetings"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        self.assertFalse(self.calls)
+
+    @patch("mtgbuddy.recall.HTTPSConnection")
+    def test_personal_room_accepts_only_a_direct_zoom_redirect_and_preserves_password(self, connection):
+        http = connection.return_value
+        response = http.getresponse.return_value
+        response.status = 302
+        response.getheader.return_value = "/j/12345678901?_x_zm_rtaid=t&_x_zm_rhtaid=u"
+        profile = self.root / "room.json"
+        until = datetime.now(timezone.utc) + timedelta(minutes=10)
+        profile.write_text(encode({"approval_id": "room", "zoom_url": ROOM + "?pwd=fixture",
+                                   "dispatch_before": until.isoformat(), "api_key": "fixture"}))
+        profile.chmod(0o600)
+        approval, _ = load_recall_profile(profile)
+        self.assertEqual(approval.url, "https://example.zoom.us/j/12345678901?pwd=fixture")
+        http.request.assert_called_once_with("GET", "/my/meeting.example", headers={"Accept": "text/html"})
+        self.assertEqual(resolve_zoom_invitation(URL), URL)
+        for invalid in ("http://zoom.us/my/meeting", "https://zoom.us.invalid/my/meeting",
+                        "https://elsewhere.test@zoom.us/my/meeting", "https://zoom.us:8443/my/meeting",
+                        ROOM + "/extra", ROOM + "?zak=other", ROOM + "#x", ROOM + "\n"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                resolve_zoom_invitation(invalid)
+        self.assertEqual(connection.call_count, 1)
+        for location in ("/signin", "/my/another.alias", "http://zoom.us/j/12345678901",
+                         "https://zoom.us.invalid/j/12345678901", "//example.test/j/12345678901",
+                         "/j/12345678901?zak=token", "/j/12345678901?pwd=different"):
+            with self.subTest(location=location), self.assertRaises(ValueError):
+                response.getheader.return_value = location
+                resolve_zoom_invitation(ROOM + "?pwd=fixture")
+        response.status = 200
+        with self.assertRaisesRegex(ValueError, "未返回会议号"):
+            resolve_zoom_invitation(ROOM)
+        response.status = 503
+        with self.assertRaisesRegex(ValueError, "稍后重试"):
+            resolve_zoom_invitation(ROOM)
+
+    @patch("mtgbuddy.recall.HTTPSConnection")
+    def test_standalone_trial_resolves_personal_link_before_recall(self, connection):
+        response = connection.return_value.getresponse.return_value
+        response.status = 302
+        response.getheader.return_value = "https://example.zoom.us/j/12345678901"
+        self.assertTrue(self.send("personal-trial", ROOM)[2])
+        self.drain()
+        self.assertEqual([path for _, method, path in self.calls if method == "POST"], ["/api/v1/bot/"])
+        with self.service.workflow_store.connect() as db:
+            self.assertEqual(db.execute("SELECT zoom_url FROM meetings").fetchone()[0], URL)
+
+    @patch("mtgbuddy.recall.HTTPSConnection")
+    def test_personal_room_matches_authorized_employee_and_dispatches_once(self, connection):
+        employee = "employee-two"
+        until = datetime.now(timezone.utc) + timedelta(minutes=10)
+        approval = RecallApproval("personal-room", URL, until, employee)
+        self.service = self.new_team((employee,), approval=approval)
+        response = connection.return_value.getresponse.return_value
+        response.status = 302
+        response.getheader.return_value = "https://example.zoom.us/j/12345678901?_x_zm_rtaid=a&_x_zm_rhtaid=b"
+        self.send("wrong-employee", ROOM)
+        self.drain()
+        self.assertIn("尚未登记", self.messages[-1])
+        connection.assert_not_called()
+        self.send("create", "「新建项目 Atlas」", owner=employee)
+        self.send("personal", ROOM, owner=employee)
+        self.drain()
+        self.assertIn("1. Atlas", self.messages[-1])
+        self.send("repeat-numeric", URL, owner=employee)
+        self.drain()
+        self.assertIn("已在等待", self.messages[-1])
+        self.assertNotIn("pwd=", self.messages[-1])
+        self.assertFalse(self.calls)
+        self.service = self.new_team((employee,), approval=approval)
+        self.send("choose", "1", owner=employee)
+        self.drain()
+        self.assertEqual(connection.call_count, 1)
+        self.assertEqual([path for _, method, path in self.calls if method == "POST"], ["/api/v1/bot/"])
+        self.assertTrue(any("｜会议纪要" in message for message in self.messages))
+        self.assertEqual(self.recipients[-1], employee)
+        with self.service.pilots[employee].workflow_store.connect() as db:
+            self.assertEqual(tuple(db.execute("SELECT zoom_url,closed,quality FROM meetings").fetchone()),
+                             (URL, 1, "reviewed"))
+            self.assertEqual(db.execute("SELECT count(*) FROM project_pending").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM project_sources").fetchone()[0], 1)
+        self.send("spent", ROOM, owner=employee)
+        self.drain()
+        self.assertIn("重新登记", self.messages[-1])
+        self.assertEqual(connection.call_count, 1)
+
+    @patch("mtgbuddy.recall.HTTPSConnection")
+    def test_personal_room_failures_do_not_consume_approval_or_queue_work(self, connection):
+        until = datetime.now(timezone.utc) + timedelta(minutes=10)
+        approval = RecallApproval("personal-room", URL, until)
+        self.service = self.new_resident(approval)
+        self.send("create", "新建项目 Atlas")
+        self.drain()
+        response = connection.return_value.getresponse.return_value
+        response.status = 302
+        response.getheader.return_value = "/j/23456789012"
+        self.send("mismatch", "Atlas：" + ROOM)
+        self.drain()
+        self.assertIn("会议号不一致", self.messages[-1])
+        response.getheader.return_value = "/j/12345678901?pwd=wrong"
+        self.send("mismatched-pwd", ROOM)
+        self.drain()
+        self.assertIn("密码与登记", self.messages[-1])
+        connection.return_value.request.side_effect = TimeoutError()
+        self.send("timeout", ROOM)
+        self.drain()
+        self.assertIn("稍后重试", self.messages[-1])
+        with self.service.workflow_store.connect() as db:
+            for table in ("meetings", "meeting_dispatch_approvals", "project_materials", "project_pending"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        self.assertFalse(self.calls)
+        self.service = self.new_resident(RecallApproval("expired", URL, datetime.now(timezone.utc) - timedelta(seconds=1)))
+        connection.reset_mock()
+        self.send("expired", ROOM)
+        self.drain()
+        self.assertIn("重新登记", self.messages[-1])
+        connection.assert_not_called()
+
+    def test_team_dispatch_stays_with_the_authorized_employee_across_restart(self):
+        employee = "employee-two"
+        until = datetime.now(timezone.utc) + timedelta(minutes=10)
+        profile = self.root / "recall-profile.json"
+        profile.write_text(encode({"approval_id": "team-approval", "zoom_url": URL, "dispatch_before": until.isoformat(),
+                                   "employee_code": employee, "api_key": "fixture", "recording_limit_seconds": 120}))
+        profile.chmod(0o600)
+        approval, configured_client = load_recall_profile(profile)
+        self.assertEqual(approval.employee_code, employee)
+        self.assertEqual(configured_client.recording_limit_seconds, 120)
+        self.service = self.new_team((employee,), approval=approval)
+        for who in (APP.employee_code, employee):
+            self.send(f"project-{who}", "新建项目 Atlas", owner=who)
+        self.drain()
+        self.send("owner-cannot-use-member-link", f"Atlas：{URL}")
+        self.drain()
+        self.assertIn("尚未登记代听授权", self.messages[-1])
+        self.assertFalse(self.calls)
+        self.status = "waiting_room"
+        self.send("member-dispatch", f"Atlas：{URL}", owner=employee)
+        self.drain()
+        with self.assertRaisesRegex(ValueError, "尚未结清"):
+            self.new_team(())
+        with self.assertRaisesRegex(ValueError, "原账号或会议链接"):
+            self.new_team((employee,), approval=RecallApproval(approval.id, URL, until))
+        self.service = self.new_team((employee,), approval=approval)
+        self.status = "host_ended"
+        self.drain()
+        delivered = [recipient for recipient, text in zip(self.recipients, self.messages)
+                     if "｜会议纪要" in text or "已归档" in text]
+        self.assertEqual(delivered, [employee])
+        member = self.service.pilots[employee]
+        with self.service.primary.workflow_store.connect() as db, member.workflow_store.connect() as other:
+            self.assertFalse(db.execute("SELECT 1 FROM meetings").fetchone())
+            self.assertEqual(tuple(other.execute("SELECT sender,chat,closed,quality FROM meetings").fetchone()),
+                             (employee, employee, 1, "reviewed"))
+            self.assertEqual(other.execute("SELECT count(*) FROM project_sources WHERE state='indexed'").fetchone()[0], 1)
+        self.assertTrue(member.recall_poller.receipts.recorded(f"recall:usage:{BOT_ID}"))
+        self.send("member-quote", "Atlas：查看原文 试点今天开始", owner=employee)
+        self.drain()
+        self.assertEqual(self.recipients[-1], employee)
+        self.assertIn("录制 00:00", self.messages[-1])
+        self.send("owner-quote", "Atlas：查看原文 试点今天开始")
+        self.drain()
+        self.assertIn("未找到", self.messages[-1])
+        self.assertEqual([path for _, method, path in self.calls if method == "POST"], ["/api/v1/bot/"])
+
+    def test_team_binds_approved_email_from_authenticated_private_events(self):
+        email = "member@example.test"
+        other_email = "second@example.test"
+        employee = "employee-two"
+        other_employee = "employee-three"
+        roster = (email, other_email)
+        self.service = self.new_team(roster, model=FixtureProjectModel())
+
+        def deliver(event_id, who, address=None, *, kind="message_from_bot_subscriber", signed=True, app=APP.app_id):
+            raw = encode({
+                "app_id": app, "event_id": event_id, "event_type": kind,
+                "event": {"employee_code": who, "email": address,
+                          "message": {"tag": "text", "text": {"content": "/help"}}},
+            }).encode()
+            return self.service.receive(raw, APP.callback_signature(raw) if signed else "")
+
+        self.assertEqual(deliver("forged", employee, email, signed=False)[0], 401)
+        self.assertEqual(deliver("other-app", employee, email, app="other-app")[0], 403)
+        self.assertFalse(deliver("group", employee, email, kind="new_mentioned_message_from_group_chat")[2])
+        self.assertFalse(deliver("unlisted", employee, "outsider@example.test")[2])
+        self.assertFalse(deliver("missing-email", employee)[2])
+        self.assertEqual(set(self.service.pilots), {APP.employee_code})
+
+        self.allowed_recipients.update((employee, other_employee))
+        self.assertTrue(deliver("enter", employee, email.upper(), kind="user_enter_chatroom_with_bot")[2])
+        self.assertFalse(deliver("reenter", employee, email, kind="user_enter_chatroom_with_bot")[2])
+        self.assertFalse(deliver("different-code", "outsider", email)[2])
+        self.assertFalse(deliver("different-email", employee, other_email)[2])
+        self.assertTrue(deliver("first-help", other_employee, other_email)[2])
+        self.assertTrue(deliver("help", employee, email)[2])
+        self.assertFalse(deliver("help", employee, email)[2])
+        self.drain()
+        self.assertEqual(self.recipients.count(employee), 2)
+        self.assertEqual(self.recipients.count(other_employee), 1)
+        self.assertEqual(sum("你好，我是 Aparecium" in message for message in self.messages), 1)
+        self.assertEqual(sum("会议代听与纪要" in message for message in self.messages), 2)
+
+        self.service = self.new_team((email,), model=FixtureProjectModel())
+        self.allowed_recipients.add(employee)
+        self.assertEqual(set(self.service.pilots), {APP.employee_code, employee})
+        self.assertFalse(deliver("removed", other_employee, other_email)[2])
+        self.assertFalse(deliver("reuse-email", other_employee, email)[2])
+        self.assertFalse(deliver("missing-again", employee)[2])
+        self.assertTrue(deliver("after-restart", employee, email)[2])
+        self.drain()
+        self.assertEqual(self.recipients[-1], employee)
+        self.assertFalse(self.calls)
+
+    def test_team_roster_permissions_and_single_resident_worker(self):
+        roster = self.root / "private-users.json"
+        roster.write_text('["employee-two"]', encoding="utf-8")
+        roster.chmod(0o600)
+        self.assertEqual(load_private_users(roster), ("employee-two",))
+        with resident_lock(self.root):
+            with self.assertRaisesRegex(ValueError, "已有 Aparecium"):
+                with resident_lock(self.root):
+                    self.fail("two resident workers share a project directory")
+        with resident_lock(self.root):
+            self.assertTrue(roster.is_file())
+        roster.chmod(0o644)
+        with self.assertRaises(ValueError):
+            load_private_users(roster)
+        roster.chmod(0o600)
+        roster.write_text('["employee-two", "employee-two"]', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_private_users(roster)
+        roster.write_text('["EMPLOYEE@example.test", "employee-two"]', encoding="utf-8")
+        self.assertEqual(load_private_users(roster), ("employee@example.test", "employee-two"))
+        roster.write_text('["EMPLOYEE@example.test", "employee@example.test"]', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_private_users(roster)
 
     def test_resident_records_until_host_ends_and_archives_to_selected_project(self):
         current = datetime.now(timezone.utc)
@@ -689,14 +1383,15 @@ class LiveTrialTests(unittest.TestCase):
         self.service.recall_poller.next_poll = 0
         self.drain()
         self.assertTrue(any("｜会议纪要" in text and "试点今天开始" in text for text in self.messages))
-        self.assertTrue(any("已归档" in text and "Atlas" in text for text in self.messages))
+        self.assertIn("项目　Atlas", self.messages[-1])
+        self.assertNotIn("项目归档", "\n".join(self.messages))
         self.send("source", "Atlas：查看原文 试点今天开始")
         self.drain()
         self.assertIn("试点今天开始", self.messages[-1])
         self.assertIn("119:58", self.messages[-1])
         self.send("duplicate-invite", f"Atlas：{URL}")
         self.drain()
-        self.assertIn("需要新的联调授权", self.messages[-1])
+        self.assertIn("需要重新登记代听授权", self.messages[-1])
         self.assertEqual([path for _, method, path in self.calls if method == "POST"], ["/api/v1/bot/"])
         with self.service.workflow_store.connect() as db:
             result = db.execute("SELECT m.closed,m.end_reason,m.quality,p.name FROM meetings m "
@@ -708,9 +1403,11 @@ class LiveTrialTests(unittest.TestCase):
         with self.service.workflow_store.connect(write=True) as db:
             db.execute("UPDATE meetings SET quality='needs_review'")
         self.service = self.new_resident(None)
+        before = len(self.messages)
         self.send("retry-without-profile", "重试纪要")
         self.drain()
-        self.assertTrue(any("已开始用本场转录重新整理纪要" in text for text in self.messages))
+        self.assertEqual(len(self.messages) - before, 1)
+        self.assertIn("｜会议纪要", self.messages[-1])
         self.assertEqual(self.model_calls.count("items"), 2)
         with self.service.workflow_store.connect() as db:
             self.assertEqual(tuple(db.execute("SELECT closed,quality,note_revision FROM meetings").fetchone()),
@@ -786,6 +1483,7 @@ class LiveTrialTests(unittest.TestCase):
         self.assertEqual(self.message_tags[-1], "interactive_message")
         self.assertIn("会议代听与纪要", guide)
         self.assertIn("每场需先登记代听授权", guide)
+        self.assertIn("个人会议室链接", guide)
         self.assertIn("查看纪要", guide)
         self.assertIn("上传 PDF", guide)
         self.assertIn("查进展、待办和原话", guide)
@@ -793,7 +1491,7 @@ class LiveTrialTests(unittest.TestCase):
         self.assertEqual(sum("你好，我是 Aparecium" in text for text in self.messages), 1)
         self.send("invite-without-profile", f"Atlas：{URL}")
         self.drain()
-        self.assertIn("请发一条已获准联调的 Zoom 邀请", self.messages[-1])
+        self.assertIn("尚未登记代听授权", self.messages[-1])
         self.assertFalse(self.calls)
 
     def test_private_pdf_upload_waits_for_project_and_keeps_previous_version(self):

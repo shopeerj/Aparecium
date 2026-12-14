@@ -121,6 +121,8 @@ def _validate(result, evidence, quality):
             raise ValueError("invalid project evidence")
         origin = evidence[ref]
         speaker_name = origin["speaker"].split(" · ", 1)[0]
+        if origin["kind"] == "meeting" and owner == speaker_name and re.fullmatch(r"发言人\s*\d+|发言者待核对", speaker_name):
+            owner = None
         self_assignment = origin["kind"] == "meeting" and owner == speaker_name and re.search(r"我来|我负责|由我", quote)
         for field in (None if self_assignment else owner, due, value):
             if field is not None and (not isinstance(field, str) or not field.strip() or _fold(field) not in _fold(quote)):
@@ -175,7 +177,7 @@ class ProjectTracker:
     def index_meeting(self, db, meeting, version, owner):
         project = self._project(db, meeting["project_id"], owner)
         # A late indexing job must not overwrite a newer published edition.
-        if meeting["note_revision"] != version or not meeting["closed"] or not meeting["notes"]:
+        if meeting["note_revision"] != version or not meeting["notes"]:
             return None
         note = self.store.load(meeting["notes"])
         transcript = self.store.load(note["transcript"])
@@ -192,9 +194,15 @@ class ProjectTracker:
         if quality != "reviewed":
             for entry in evidence.values():
                 entry["title"] += " · " + ("片段纪要" if quality == "partial" else "待复核纪要")
-        return self._index(db, project["id"], project["name"], f"meeting:{meeting['id']}", version,
-                           evidence, quality, accepted=f"已归档「{detail_text(note['title'] or 'Zoom 会议纪要')}」。",
-                           meeting_id=meeting["id"])
+        source_key = f"meeting:{meeting['id']}"
+        self._index(db, project["id"], project["name"], source_key, version, evidence, quality,
+                    accepted="", meeting_id=meeting["id"])
+        row = db.execute("SELECT state,statements FROM project_sources WHERE project_id=? AND source_key=? AND version=?",
+                         (project["id"], source_key, version)).fetchone()
+        topics = {item["topic"] for item in json.loads(row["statements"])}
+        decisions = _decisions(self._statements(db, project["id"]))
+        conflict = any(topic in topics and _conflict(positions) for topic, (_, positions) in decisions.items())
+        return {"project": project["name"], "indexed": row["state"] == "indexed", "conflict": conflict}
 
     @staticmethod
     def _project(db, project_id, owner):
@@ -240,7 +248,7 @@ class ProjectTracker:
               cost=getattr(self.model, "cost", None))
         heading = f"**{detail_text(name)}｜项目归档**"
         if state == "failed":
-            return f"{heading}\n\n原文已保留，暂时无法整理到项目进展。"
+            return None if meeting_id is not None else f"{heading}\n\n原文已保留，暂时无法整理到项目进展。"
         earlier = _decisions(prior)
         if fingerprint is not None:
             db.execute("DELETE FROM project_unavailable_files WHERE project_id=? AND source_key=?",
@@ -258,6 +266,8 @@ class ProjectTracker:
                     lines.append(f"依据 {self.owner_label} 的确认记录。原安排保留在项目历史。")
                 trace(db, meeting_id, "project_decision", "pass",
                       "explicit_owner_confirmation" if decision["kind"] == "confirmation" else "source_decision")
+        if meeting_id is not None:
+            return None
         for statement in statements:
             if statement["kind"] in ("risk", "proposal", "task_update"):
                 lines.append(f"{_KIND_LABEL[statement['kind']]}　{detail_text(_display(statement))}")

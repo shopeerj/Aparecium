@@ -48,7 +48,7 @@ python3 -m mtgbuddy project-dry-run
 
 ### 在 SeaTalk 私聊体验样例
 
-使用现有的 SeaTalk 本人绑定，通过一次性本机设置页注入应用凭据。样例模式使用单独的本机目录，只受理「样例会议一」与「样例会议二」，会议部分由模拟转录驱动，查询与归档回复发回本人私聊。
+使用现有的 SeaTalk 本人绑定，通过一次性本机设置页注入应用凭据。样例模式使用单独的本机目录，只受理「样例会议一」与「样例会议二」，会议部分由模拟转录驱动，项目归属和纪要合并成一条私聊结果。
 
 ```sh
 python3 -m mtgbuddy project-seatalk --sample-meetings \
@@ -116,7 +116,30 @@ mkdir -p .local/bin
 
 常驻入口通过 `--pdf-uploads` 接收本人私聊的 PDF。使用 SeaTalk 原生文件按钮发送附件，再指定项目。在同一项目上传同名文件会建立新版本，可用「项目名：查看历史原文 关键词」查到旧版页码和原话。只需限定测试文件时，可以给 `--pdf-uploads` 指定文件名。
 
-A 的常驻入口复用 Recall 东京区适配器。获得单场授权后，在 LaunchAgent 参数中配置 `--recall-profile`，指向本人专用的 `0600` JSON。文件包含 `approval_id`、`zoom_url`、带时区的 `dispatch_before` 和 `api_key`，测试确需限制录制时间时才填 `recording_limit_seconds`。每个 `approval_id` 仅可登记一次派会，服务在发起 Recall 调用前复查有效期。主持人结束会议后，服务轮询同一次录制的最终转录，用公司 Codex 生成与复核纪要，再回到本人私聊并归入所选项目。派会和回传沿用已落盘回执，重启后继续跟踪已派出的 Bot。保留同一工作区凭据到转录与费用估算登记完毕。 [Recall 派会 API](https://docs.recall.ai/reference/bot_create)
+### 团队代听
+
+启用 `--team-recall` 后，原绑定账号和私聊白名单成员共用同一份 Recall 东京区预付额度。成员在 Aparecium 私聊直接发 Zoom 链接，按提示选项目或新建项目。也可发「已有项目名：Zoom 链接」。主持人按 Zoom 提示放行和允许录制。发「会议状态」看进度，发「停止代听」退出。
+
+SeaTalk WebSocket 将私聊投递到本机。服务核验发件人、项目、链接和余额，再调用 [Recall 派会 API](https://docs.recall.ai/reference/bot_create)。Recall 提供静音参会和流式转录。主持人结束会议后，本机通过已登录的 Codex CLI 显式指定 `gpt-6.2-sol`，分别生成纪要、复核并提取项目进展。结果回到发起人的私聊和该账号选定的项目。项目原话从本机证据记录中查询。
+
+Zoom 参会名称取自经 SeaTalk 验证的发起人邮箱。例如 `alex.lee@example.com` 派出的 Bot 显示为 `alex.lee's Aparecium Bot`。每个私聊独立保留名称，已绑定员工重启后仍可沿用。没有可信邮箱时使用通用名称。项目名、消息正文和会议室所有者不会改变参会名称。
+
+**首次设置**　在 [东京区账单页](https://ap-northeast-1.recall.ai/dashboard/billing/payment-method) 核对按量余额、未结算用量和自动充值状态。仅使用现有余额时应保持自动充值关闭。为本机常驻服务准备独立的东京区密钥。在已配置好 WebSocket 启动项的机器上，按已获批的余额设置一次本机额度。下面用 100 美分示例。
+
+```sh
+/usr/bin/swiftc -D RECALL mtgbuddy/seatalk_keychain.swift -o .local/bin/mtgbuddy-recall-keychain
+./scripts/aparecium setup-recall --initial-cents 100
+```
+
+将密钥填入终端打印的一次性本机设置页。只读验证成功后，密钥保存在独立的 macOS 钥匙串条目中。若已建立账本，重试或更换密钥使用 `./scripts/aparecium setup-recall`，省略初始额度。在 LaunchAgent 的 `ProgramArguments` 追加 `--team-recall` 后执行 `./scripts/aparecium restart`。服务启动前检查凭据和本机账本。日常重启、轮换密钥、后续充值均不会自动增加团队额度。单场授权、模拟会议和团队模式互斥。
+
+**余额与并发**　每人同时处理一场会议。同一数字会议号在用量结算前只派一个 Bot。发起时跨成员原子预留费用，按可用额度动态缩短录制时长，单场最多 4 小时，另按 180 秒 Bot 运行预留候场和收尾费用。可用额不足以覆盖这部分及至少 1 分钟录制时暂停新派会。明确拒绝会释放预留，余额不足的 402 响应会暂停全部新派会。请求结果不明或缺少用量时保留预留，先核对服务商记录再处理。服务重启后继续跟踪已派出的 Bot。
+
+本机账本 `team-credit.sqlite3` 用 [按秒计费规则](https://docs.recall.ai/docs/calculating-usage) 和 [公开单价](https://www.recall.ai/pricing) 对 Bot 运行及转录分别按每小时 US$0.50 和 US$0.15 估算。它无法覆盖其他应用支出、额外处理时间或结算差异。Recall [允许余额降至零后在途录制继续](https://docs.recall.ai/docs/billing-faq)，实际余额以平台为准。服务没有自动购买额度的逻辑。
+
+### 单场联调
+
+需要独立限额测试时，在 LaunchAgent 参数中配置 `--recall-profile`，指向本人专用的 `0600` JSON。文件包含 `approval_id`、`zoom_url`、带时区的 `dispatch_before` 和 `api_key`，测试确需限制录制时间时才填 `recording_limit_seconds`。每个 `approval_id` 仅可登记一次派会，服务在发起 Recall 调用前复查有效期。保留同一工作区凭据到转录与费用估算登记完毕。
 
 短会联调时，以 Aparecium 私聊的「已开始录制」作为发言信号。达到配置的录制上限后，Bot 自动退出并在原私聊提示结果。完整纪要与项目自动归档要求主持人正常结束会议和同一次录制的有效转录。 [Recall 自动离会参数](https://docs.recall.ai/docs/automatic-leaving-behavior)
 
@@ -134,6 +157,20 @@ A 的常驻入口复用 Recall 东京区适配器。获得单场授权后，在 
 `start` 和 `restart` 会检查本机目录、运行时、钥匙串、已验证的私聊及核准的线程配置，等 WebSocket 接通后返回。`stop` 停止服务并关闭登录自启动。`start` 会恢复。App Secret 轮换后仍通过一次性本机设置页更新钥匙串。
 
 私聊发「项目名：线程纪要」，可整理该项目已同步的线程文字。「背景」标明消息覆盖范围，后续栏目列出结论与分歧、行动项及原文引用。
+
+### 开放给指定员工
+
+在 SeaTalk 后台的 **Service Scope → Whitelist Employee** 添加员工。**Data Scope** 决定应用能读取谁的员工资料，可以和使用范围分别设置。
+
+LaunchAgent 的 `--private-users` 指向本机名单的绝对路径，例如 `.local/aparecium-private-users.json` 对应的绝对路径。名单是权限为 `0600` 的 JSON 文件，内容可填写公司邮箱或 SeaTalk `employee_code`。例如 `["name@example.com"]` 额外允许一位员工，`[]` 只服务原绑定账号。保存后运行 `./scripts/aparecium restart`。应用按 SeaTalk 私聊事件验证邮箱，首次匹配后绑定该员工编号。 [SeaTalk 私聊事件](https://open.seatalk.io/docs/event_message_received_from_bot_subscriber)
+
+成员在同一个 Bot 的各自私聊中使用 `/help`、项目、备注、PDF 和纪要功能。每个账号保留独立的项目、材料、查询和回传记录。原绑定账号继续使用原有数据和已配置的数据来源。移除员工并重启后，该账号的队列暂停处理。
+
+可直接复制「新建项目 Atlas」创建项目。连续发来多条材料时，按提示逐条选择项目，发「取消这条」可跳过当前消息。
+
+代听支持带数字会议号的 Zoom 邀请和 `https://example.zoom.us/my/个人名称` 形式的个人会议室链接。Aparecium 只读取 Zoom 返回的第一跳地址，核对会议号后派会。若会议设有密码，请发含 `pwd` 的完整邀请，因为个人链接可能不附带密码。 [Zoom 个人会议室](https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0068443) · [Recall 参会密码说明](https://docs.recall.ai/docs/zoom-faq)
+
+团队模式沿用私聊名单，无需逐场登记。若使用单场测试模式，可在 `--recall-profile` 中增加 `employee_code` 指定发起人。省略时默认归原绑定账号。等会议结束并登记用量后再切换模式或移除正在代听的员工。
 
 ### 群聊绑定（暂停）
 
@@ -171,7 +208,7 @@ python3 -m mtgbuddy trial --state-dir .local/trial-01 --recording-limit-seconds 
 
 派会时启用 Recall 流式转录，关闭混合视频保存，并使用 Recall 默认的录制触发条件。会议由 Zoom 控制候场与录制权限。 [Recall 派会参数](https://docs.recall.ai/reference/bot_create.md) · [Recall 录制控制](https://docs.recall.ai/docs/recording-control)
 
-当纪要标记待复核，或最终转录已保存但模型生成失败，原私聊可发送「重试纪要」。服务用本场已保存的转录重新整理，先回执，再返回新版本。重试复用同一场会议，历史版本和投递回执保存在本机。
+当纪要标记待复核，或最终转录已保存但模型生成失败，原私聊可发送「重试纪要」。服务使用已保存的转录，仅返回一次整理结果。重试不会再次派会，历史版本和投递回执保留在本机。
 
 ### 逐场请求录制诊断
 
@@ -205,4 +242,6 @@ python3 -m mtgbuddy trial --state-dir .local/trial-auto-01 --recording-limit-sec
 
 在 Aparecium 私聊发送 `/help` 可查看发起代听、添加材料、查项目和同步讨论的操作示例。常驻指南始终显示会议用法，并说明每场派会前需登记授权。查看和重试已有纪要可在单场 Recall 配置清理后继续使用。PDF、外部链接、线程和群聊的说明随对应能力启用。
 
-私聊纪要按「会议背景、关键结论、待确认问题、行动项」展示，正文标明方案或目标。有可靠记录时显示北京时间和可识别发言者，末尾注明可核对的转录来源。用「查看纪要」查询最近一场，长纪要可发送 `/会议 纪要 第2页`。内部会议 ID、证据段号及复核记录均保留在本机。
+私聊纪要按「01｜会议背景、02｜关键结论、03｜待确认问题、04｜行动项」展示。正文标明方案或目标，行动项标注负责人、预计完成时间和状态。有可靠记录时显示北京时间和可识别发言者，末尾注明转录来源。每一版仅主动投递一条消息，项目归属和分歧提醒并入纪要，手动导入材料仍有独立回执。短纪要使用 SeaTalk 卡片，长纪要首条注明页数和继续阅读方式。用「查看纪要」查询最近一场，发送 `/会议 纪要 第2页` 继续查看。
+
+引文只允许在同一段转录中唯一匹配时还原汉字之间的空格。缺乏原文支持的负责人、时间、依赖和相关方逐项清除。无法核对的条目交给模型修订，不影响其他条目保留。内部会议编号、证据段号及复核记录均保留在本机。

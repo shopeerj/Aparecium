@@ -3,17 +3,20 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 
-def guide_section(*, projects, resident):
+def guide_section(*, projects, resident, shared=False):
     invite = ("发「项目名：Zoom 参会链接」，或直接发链接后选项目。"
               if projects else "发已获准的 Zoom 参会链接。")
-    if resident:
-        invite += "每场需先登记代听授权。"
+    if shared:
+        invite = ("直接发 Zoom 链接后选项目，或发「项目名：Zoom 链接」。支持个人会议室。"
+                  "有密码时请发含密码的完整邀请。代听使用团队共享额度。")
+    elif resident:
+        invite = "每场需先登记代听授权。支持 Zoom 参会链接和个人会议室链接。有密码时，请用含密码的完整邀请登记。" + invite
     archive = "并归入所选项目" if projects else ""
     return (
         "会议代听与纪要",
         f"- **发起代听**　{invite}\n"
         "- **会中**　主持人放行并允许录制后，我会静音代听。发「会议状态」看进度，发「停止代听」让我退出。\n"
-        f"- **会后**　主持人结束会议后，我会自动整理纪要并发回私聊{archive}。\n"
+        f"- **会后**　主持人结束会议后，我会自动整理纪要并发回私聊{archive}。每次只推送一条结果。\n"
         "- **重看或重试**　发「查看纪要」看最近一场，长纪要可发「/会议 纪要 第2页」。"
         "待复核或生成失败时可发「重试纪要」。",
     )
@@ -164,6 +167,65 @@ def validate_draft(draft: dict, segments: list[dict]):
     validate(draft.get("items"), segments)
 
 
+def _source_span(quote, original):
+    """Recover only a unique, contiguous span in the cited segment. Never merge digits or Latin words."""
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    if quote in original:
+        return quote
+    needle = _HAN_SPACING.sub("", quote)
+    compact = _HAN_SPACING.sub("", original)
+    index = compact.find(needle)
+    if index < 0 or compact.find(needle, index + 1) >= 0:
+        return None
+    omitted = {i for gap in _HAN_SPACING.finditer(original) for i in range(*gap.span())}
+    offsets = [i for i in range(len(original)) if i not in omitted]
+    return original[offsets[index]:offsets[index + len(needle) - 1] + 1]
+
+
+def prepare_draft(raw, segments):
+    """Clean metadata locally and keep only evidence-backed items for independent review."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+        raise ValueError("invalid meeting note format")
+    sources = {segment["id"]: segment["text"] for segment in segments}
+    kept, changes, issues = [], [], []
+    for number, original_item in enumerate(raw["items"], 1):
+        try:
+            if not isinstance(original_item, dict):
+                raise ValueError("invalid meeting note item fields")
+            item = dict(original_item)
+            original = sources[item["segment_id"]]
+            span = _source_span(item["quote"], original)
+            if not span:
+                raise ValueError("invalid meeting note or evidence")
+            if span != item["quote"]:
+                changes.append("quote_spacing_restored")
+                item["quote"] = span
+            for key in ("owner", "due", "depends_on", "related"):
+                value = item.get(key)
+                if value is None:
+                    continue
+                if _source_span(value, original) is not None:
+                    continue
+                changes.append("unsupported_" + key + "_removed")
+                item[key] = None
+                # A copied, ungrounded field must not survive in the visible description.
+                if isinstance(value, str) and value.strip() and value in item["text"]:
+                    if key == "due" and item["text"].startswith(value):
+                        item["text"] = item["text"][len(value):].lstrip(" ，、：,")
+                    if value in item["text"]:
+                        raise ValueError("unsupported metadata in body")
+            validate([item], segments)
+            kept.append(item)
+        except (ValueError, TypeError, KeyError):
+            issues.append(f"第 {number} 条缺少可验证的逐字引用或字段，请依据原转录重新核对该项。")
+    draft = {"title": raw.get("title"), "items": kept}
+    validate_draft(draft, segments)
+    if not kept and not issues:
+        issues.append("未提取到有原文支持的纪要条目。")
+    return normalize_draft(draft), changes, issues
+
+
 def normalize_draft(draft):
     """Normalize readability fields while leaving transcript quotes intact."""
     for item in draft["items"]:
@@ -179,14 +241,13 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
                 "发送「重试纪要」，我会用本场转录重新整理。"]
     topic = detail_text(note.get("title", "")).removesuffix("会议纪要").strip(" ｜|-—")
     title = f"**{topic}｜会议纪要**" if topic else "**Zoom 会议纪要**"
-    lines = [title]
-    if note.get("note_revision", 1) > 1:
-        update = "补发纪要，仍需核对。"
-        if note["quality"] == "reviewed":
-            update = "补发片段纪要。" if note.get("limited_recording") else "补发完整纪要。"
-        lines.extend(("", f"**更新说明**　{update}", ""))
+    lines = [title, ""]
+    archive = note.get("archive")
+    if archive:
+        name = detail_text(archive["project"])
+        lines.append(f"项目　{name}" if archive["indexed"] else f"项目　{name}（原文已保存，项目进展暂未更新）")
     if note.get("limited_recording"):
-        lines.extend(("", "**覆盖范围**　录制达到测试时限。本纪要仅整理已录制片段。", ""))
+        lines.append("**覆盖范围**　仅整理已录制片段。")
     if ended_at:
         end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
         lines.append(f"结束时间 {end:%Y-%m-%d %H:%M}（北京时间）")
@@ -196,10 +257,9 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     )
     lines.append("可识别发言者 " + ("、".join(speakers) or "待确认"))
     if note["quality"] == "needs_review":
-        lines.extend(("", "**待复核**　部分内容仍需结合会议原话核对。",
-                      "发送「重试纪要」，我会用本场转录重新整理。"))
+        lines.extend(("", "**待复核**　部分内容仍需结合原话核对。发送「重试纪要」可重新整理。"))
     blocks = []
-    for heading, kinds in _DISPLAY_SECTIONS:
+    for index, (heading, kinds) in enumerate(_DISPLAY_SECTIONS, 1):
         group = []
         for item in note["items"]:
             if item["kind"] not in kinds:
@@ -212,18 +272,23 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
                 owner = detail_text(item.get("owner") or "") or "待确认"
                 due = detail_text(item.get("due") or "") or "待确认"
                 status = item.get("status") if item.get("status") in ACTION_STATES else "待确认"
-                item_text += f"\n  负责人 {owner}，预计完成 {due}，状态 {status}"
+                item_text += f"\n   负责人 {owner} ｜ 预计完成时间 {due} ｜ 状态 {status}"
                 if dependency := detail_text(item.get("depends_on") or ""):
-                    item_text += f"，依赖 {dependency}"
+                    item_text += f" ｜ 依赖 {dependency}"
             if item["kind"] == "question":
                 owner = detail_text(item.get("owner") or "")
                 related = detail_text(item.get("related") or "")
                 details = [f"{label} {value}" for label, value in (("跟进人", owner), ("相关方", related)) if value]
                 if details:
-                    item_text += "\n  " + "，".join(details)
-            group.append(f"- {item_text}")
+                    item_text += "\n   " + " ｜ ".join(details)
+            if item_text not in group:
+                group.append(item_text)
+        if heading == "待确认问题" and archive and archive["conflict"]:
+            group.append("本次讨论与项目已有记录出现不同口径。可在项目中查看「最新进展」核对各方原话。")
+        if index != 1:
+            group = [f"{n}. {text}" for n, text in enumerate(group, 1)]
         empty = "目前可核对的信息不足。" if note["quality"] == "needs_review" else "转录中未见明确事项。"
-        blocks.append(f"\n**{heading}**\n\n{group[0] if group else empty}")
+        blocks.append(f"\n**{index:02}｜{heading}**\n{group[0] if group else empty}")
         blocks.extend(group[1:])
     source = f"本场 Zoom 转录，共 {len(segments)} 段发言" if segments else "本场 Zoom 转录"
     blocks.append(f"\n**来源**　{source}。")
@@ -235,4 +300,8 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
         result[-1] += "\n" + block
     if len(result) == 1:
         return result
-    return [f"{text}\n\n第 {index} 页，共 {len(result)} 页" for index, text in enumerate(result, 1)]
+    output = []
+    for index, text in enumerate(result, 1):
+        hint = f"　发送「/会议 纪要 第{index+1}页」继续查看。" if index < len(result) else ""
+        output.append(f"{text}\n\n第 {index} 页，共 {len(result)} 页{hint}")
+    return output

@@ -3,15 +3,17 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlsplit
 
-from .recall import RecallApproval
+from .recall import RecallApproval, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
 from .skills.project_progress import thread_minutes
-from .skills.meeting_notes import FixtureNotes, detail_text, normalize_draft, pages, private_text, redact, validate_draft
+from .skills.meeting_notes import FixtureNotes, detail_text, pages, prepare_draft, private_text, redact
 from .skills.project_progress import SelectedMeeting, route as route_project
 from .skills.project_progress.groups import GUIDE_SECTION as GROUP_GUIDE
 from .skills.project_progress.threads import GUIDE_SECTION as THREAD_GUIDE
 from .storage import Store, encode, enqueue, now, trace
+from .team_credit import PROBLEMS as TEAM_PROBLEMS, TeamCredit, team_dispatch_id, team_invite
 from .webhooks import AUTO_RECORDING_CHECK_FAILED, EMPTY_TRANSCRIPT
 
 
@@ -35,6 +37,7 @@ class Binding:
     automatic_note_delivery: bool = False
     sample_capture: bool = False
     recall_approval: Optional[RecallApproval] = None
+    team_credit: Optional[TeamCredit] = None
 
 
 def number(meeting_id: int) -> str:
@@ -62,7 +65,8 @@ class MeetingWorkflow:
         self.skills = (meeting_notes, project_progress) if projects else (meeting_notes,)
         sections = []
         if not binding.sample_capture and (binding.zoom_urls or show_meeting_help):
-            sections.append(meeting_notes.guide_section(projects=projects, resident=show_meeting_help))
+            sections.append(meeting_notes.guide_section(projects=projects, resident=show_meeting_help,
+                                                       shared=binding.team_credit is not None))
         if projects:
             sections.append(project_progress.intake_guide(
                 pdf=bool(self.workspace_import and self.workspace_import.download_pdf),
@@ -150,18 +154,18 @@ class MeetingWorkflow:
         segments = self.store.load(note["transcript"])["segments"]
         return pages(note, segments=segments, ended_at=note.get("ended_at") or meeting["ended_at"])
 
-    def _queue_note_pages(self, db, meeting, *, replace_queued=False):
+    def _queue_note(self, db, meeting, *, replace_queued=False):
         rendered = self._render_notes(meeting)
-        for index, text in enumerate(rendered, 1):
-            key = note_job_key("notes", meeting, index)
-            payload = {
-                "text": text, "chat": meeting["chat"], "note_page": index,
-                "page_count": len(rendered), "layout_version": 2,
-            }
-            enqueue(db, key, "send", meeting["id"], payload)
-            if replace_queued:
-                db.execute("UPDATE jobs SET payload=? WHERE job_key=? AND state IN ('queued','paused')",
-                           (encode(payload), key))
+        text = rendered[0]
+        key = note_job_key("notes", meeting, 1)
+        payload = {"text": text, "chat": meeting["chat"], "note_page": 1,
+                   "page_count": len(rendered), "layout_version": 3}
+        if text.startswith("**") and "**\n\n" in text:
+            payload["card_title"] = text[2:].split("**\n\n", 1)[0]
+        enqueue(db, key, "send", meeting["id"], payload)
+        if replace_queued:
+            db.execute("UPDATE jobs SET payload=? WHERE job_key=? AND state IN ('queued','paused')",
+                       (encode(payload), key))
 
     def _advance(self, db, meeting_id):
         meeting = self._meeting(db, meeting_id)
@@ -173,7 +177,13 @@ class MeetingWorkflow:
             trace(db, meeting_id, "note_authorization", "warn", "awaiting_grant")
             return
         if meeting["notes"]:
-            self._queue_note_pages(db, meeting)
+            if (self.project_tracker and meeting["project_id"]
+                    and "archive" not in self.store.load(meeting["notes"])):
+                version = meeting["note_revision"]
+                enqueue(db, f"project-meeting:{meeting_id}:{version}", "project_index", meeting_id,
+                        {"chat": meeting["chat"], "version": version})
+            else:
+                self._queue_note(db, meeting)
         elif meeting["candidate"]:
             enqueue(db, note_job_key("review", meeting, meeting["attempt"]), "review", meeting_id)
         else:
@@ -200,7 +210,9 @@ class MeetingWorkflow:
 
         text = event["text"].strip()
         command = PRIVATE_SHORTCUTS.get(text, text)
-        if project_progress not in self.skills and command in self.binding.zoom_urls:
+        if project_progress not in self.skills and (
+            command in self.binding.zoom_urls or (self.binding.single_meeting and is_personal_room(command))
+        ):
             self._accept_meeting(db, job, event, command)
             return
         if command in ("/help", "/会议", "/会议 帮助"):
@@ -228,17 +240,17 @@ class MeetingWorkflow:
         if not match or ((match[3] or match[4]) and match[1] != "纪要"):
             if project_progress in self.skills and not command.startswith("/"):
                 result = route_project(db, event, command, self.binding.zoom_urls,
+                                       check_meeting=self._meeting_target,
                                        research_enabled=self.project_research is not None,
                                        tracking_enabled=self.project_tracker is not None,
                                        workspace_import=self.workspace_import, thread_sync=self.thread_sync,
                                        group_sync=self.group_sync)
                 if isinstance(result, SelectedMeeting):
-                    accepted = self._accept_meeting(db, job, event, result.url, project_id=result.project_id,
-                                                    created_project=result.created_project)
-                    if accepted and result.pending_id is not None:
-                        db.execute("DELETE FROM project_pending WHERE id=?", (result.pending_id,))
+                    self._accept_meeting(db, job, event, result.url, project_id=result.project_id,
+                                         created_project=result.created_project)
                 elif result is not None:
                     self._reply(db, job, event, result)
+                project_progress.next_choice(db, event)
                 return
             self._reply(db, job, event, "请发一条获准的 Zoom 参会链接，或输入 /help 查看用法。")
             return
@@ -256,7 +268,6 @@ class MeetingWorkflow:
         meeting_id = meeting["id"]
         if action == "重试纪要":
             if self.can_reissue_notes(db, meeting):
-                self._reply(db, job, event, "已开始用本场转录重新整理纪要。完成后会发回这里。", meeting_id)
                 self.reissue_notes(db, meeting)
             else:
                 self._reply(db, job, event, self._status(db, meeting) + "。", meeting_id)
@@ -306,7 +317,18 @@ class MeetingWorkflow:
             elif job["kind"] == "project_index":
                 if job["meeting_id"] is not None:
                     meeting = self._meeting(db, job["meeting_id"])
-                    text = self.project_tracker.index_meeting(db, meeting, payload["version"], self.binding.sender)
+                    if (meeting["note_revision"] != payload["version"] or not meeting["notes"]
+                            or meeting["sender"] != self.binding.sender or meeting["chat"] != self.binding.chat):
+                        return
+                    archive = self.project_tracker.index_meeting(db, meeting, payload["version"], self.binding.sender)
+                    if not meeting["closed"]:
+                        note = self.store.load(meeting["notes"])
+                        note["archive"] = archive
+                        saved = self.store.save(meeting["id"], "notes-v2", note)
+                        db.execute("UPDATE meetings SET notes=? WHERE id=?", (saved, meeting["id"]))
+                        self._queue_note(db, self._meeting(db, meeting["id"]))
+                    # Old post-delivery jobs can still finish indexing without a second private reply.
+                    return
                 else:
                     text = self.project_tracker.index_note(db, payload["event_id"], self.binding.sender)
             else:
@@ -323,29 +345,95 @@ class MeetingWorkflow:
         if text:
             self._reply(db, job, payload, text)
 
-    def _accept_meeting(self, db, job, event, url, *, project_id=None, created_project=False):
+    def _meeting_target(self, db, url):
+        """Resolve the public alias before queuing a project choice or dispatching."""
+        if self.binding.team_credit and url:
+            try:
+                url = team_invite(url)
+            except ValueError as error:
+                trace(db, None, "dispatch_approval", "fail", "invalid_team_invitation")
+                return url, str(error)
+            return url, self._meeting_blocker(db, url)
+        if not is_personal_room(url) or not (self.binding.recall_approval or self.binding.single_meeting):
+            return url, self._meeting_blocker(db, url)
+        if len(self.binding.zoom_urls) != 1:
+            return url, "请先登记本场会议的完整参会链接。"
+        approved, = self.binding.zoom_urls
+        problem = self._meeting_blocker(db, approved)
+        if problem:
+            return url, problem
+        try:
+            destination = urlsplit(resolve_zoom_invitation(url))
+        except ValueError as error:
+            trace(db, None, "zoom_personal_room", "warn", "personal_room_unresolved")
+            return url, str(error)
+        registered = urlsplit(approved)
+        if destination.path != registered.path:
+            trace(db, None, "zoom_personal_room", "fail", "personal_room_not_approved")
+            return url, "这个个人会议室与本场登记的会议号不一致。请核对会议邀请后再试。"
+        if destination.query and destination.query not in registered.query.split("&"):
+            trace(db, None, "zoom_personal_room", "fail", "personal_room_passcode_mismatch")
+            return url, "个人会议室的密码与登记的邀请不一致。请用最新的完整参会链接重新登记。"
+        trace(db, None, "zoom_personal_room", "pass", "personal_room_matches_approved_meeting")
+        return approved, self._meeting_blocker(db, approved)
+
+    def _meeting_blocker(self, db, url):
+        if not url:
+            trace(db, None, "project_selection", "fail", "multiple_zoom_invitations")
+            return "一次只能安排一场代听。请单独发送这场会议的 Zoom 参会链接。"
+        if not self.binding.team_credit and url not in self.binding.zoom_urls:
+            try:
+                invite = urlsplit(zoom_invitation(url))
+            except ValueError:
+                trace(db, None, "project_selection", "fail", "unsupported_zoom_invitation")
+                return "无法识别这条 Zoom 链接。请从会议邀请中复制完整参会链接。"
+            trace(db, None, "project_selection", "fail", "zoom_invite_not_in_trial")
+            if invite.path.startswith("/my/"):
+                return ("已识别 Zoom 个人会议室链接。本场尚未登记代听授权，请联系 Aparecium 管理员登记。"
+                        "如果会议有密码，登记时请使用含密码的 /j/ 完整邀请链接。")
+            return "这场会议尚未登记代听授权。请联系 Aparecium 管理员登记本场会议，完成后再发一次参会链接。"
         if self.binding.single_meeting and db.execute("SELECT 1 FROM meetings LIMIT 1").fetchone():
-            self._reply(db, job, event, "这次测试已安排过代听。发送「会议状态」可查看进度。")
-            return False
+            return "这次测试已安排过代听。发送「会议状态」可查看进度。"
         active = db.execute("SELECT id FROM meetings WHERE closed=0").fetchone()
         if active:
-            self._reply(db, job, event, "上一场会议仍在处理，请等结束后再发新的会议邀请。")
-            return False
+            return "上一场会议仍在处理，请等结束后再发新的会议邀请。"
+        if self.binding.team_credit:
+            _, reason = self.binding.team_credit.quote(url)
+            if reason:
+                trace(db, None, "dispatch_approval", "fail", reason)
+                return TEAM_PROBLEMS[reason] + "。"
         approval = self.binding.recall_approval
         if approval is not None:
             used = db.execute("SELECT 1 FROM meeting_dispatch_approvals WHERE approval_id=?", (approval.id,)).fetchone()
             if used or not approval.allows(url):
                 trace(db, None, "dispatch_approval", "fail", "approval_already_used" if used else "approval_expired_or_wrong_link")
-                self._reply(db, job, event, "这场会议需要新的联调授权。确认后可重新发送本场 Zoom 链接。")
-                return False
+                return "这场会议需要重新登记代听授权。确认后可重新发送本场 Zoom 链接。"
+        return None
+
+    def _accept_meeting(self, db, job, event, url, *, project_id=None, created_project=False):
+        original = url
+        url, problem = self._meeting_target(db, url)
+        if project_id and url:
+            # A scoped resend also resolves the original unscoped invitation.
+            db.execute("DELETE FROM project_pending WHERE owner=? AND chat=? AND content IN (?,?)",
+                       (event["sender"], event["chat"], original, url))
+        if problem:
+            if created_project:
+                project = db.execute("SELECT name FROM projects WHERE id=?", (project_id,)).fetchone()
+                problem = f"已创建「{detail_text(project['name'])}」。\n\n{problem}"
+            self._reply(db, job, event, problem)
+            return False
+        approval = self.binding.recall_approval
         meeting_id = db.execute(
             "INSERT INTO meetings(sender, chat, zoom_url, created_at, project_id) VALUES (?, ?, ?, ?, ?)",
             (event["sender"], event["chat"], url, now(), project_id),
         ).lastrowid
-        if approval is not None:
+        if approval is not None or self.binding.team_credit:
+            identifier = approval.id if approval else team_dispatch_id(self._meeting(db, meeting_id))
             db.execute("INSERT INTO meeting_dispatch_approvals(approval_id, meeting_id) VALUES (?,?)",
-                       (approval.id, meeting_id))
-            trace(db, meeting_id, "dispatch_approval", "pass", "one_meeting_approval_reserved")
+                       (identifier, meeting_id))
+            trace(db, meeting_id, "dispatch_approval", "pass",
+                  "one_meeting_approval_reserved" if approval else "allowlisted_private_request")
         trace(db, meeting_id, "accepted", "pass", "configured_private_chat_and_zoom")
         if self.binding.sample_capture:
             detail = "我会整理样例转录，将纪要发回这里并归入项目。"
@@ -355,6 +443,9 @@ class MeetingWorkflow:
             detail = "请主持人在等候室放行。我入会后会向主持人申请录制。"
         elif self.binding.shop_agent_recording:
             detail = "请主持人在等候室放行。获准录制后，我会静音代听。"
+            if self.binding.team_credit:
+                seconds, _ = self.binding.team_credit.quote(url)
+                detail += f"按当前团队额度，本场预计最多可录制 {seconds // 60} 分钟。"
         else:
             detail = "请主持人放行并允许转录。"
         if project_id:
@@ -390,9 +481,14 @@ class MeetingWorkflow:
         approval_id = db.execute("SELECT approval_id FROM meeting_dispatch_approvals WHERE meeting_id=?",
                                  (meeting["id"],)).fetchone()
         approval = self.binding.recall_approval
-        if (approval_id or approval) and self.services.lookup(job["job_key"]) is None:
-            if not (approval and approval_id and approval_id["approval_id"] == approval.id
-                    and approval.allows(meeting["zoom_url"])):
+        credit = self.binding.team_credit
+        identifier = approval_id["approval_id"] if approval_id else None
+        if (identifier or approval or credit) and self.services.lookup(job["job_key"]) is None:
+            valid = (approval and identifier == approval.id and approval.allows(meeting["zoom_url"]))
+            if credit:
+                valid = (identifier == team_dispatch_id(meeting) and meeting["project_id"]
+                         and meeting["sender"] == self.binding.sender and meeting["chat"] == self.binding.chat)
+            if not valid:
                 if self.services.dispatch_attempted(job["job_key"]):
                     db.execute("UPDATE meetings SET problem='dispatch_unknown' WHERE id=?", (meeting["id"],))
                     trace(db, meeting["id"], "dispatch", "warn", "prior_attempt_needs_reconciliation")
@@ -403,11 +499,14 @@ class MeetingWorkflow:
                 return
         result = self._receipt(db, job, "dispatch", {
             "meeting_id": meeting["id"], "zoom_url": meeting["zoom_url"], "muted": True,
+            **({"team_dispatch": identifier} if credit else {}),
         })
         if result is None:
             db.execute("UPDATE meetings SET problem='dispatch_unknown' WHERE id=?", (meeting["id"],))
             return "blocked"
-        if result.get("problem") in {"zoom_recording_not_authorized", "zoom_recording_unavailable", "recall_dispatch_rejected"}:
+        if result.get("problem") in {"zoom_recording_not_authorized", "zoom_recording_unavailable",
+                                      "recall_dispatch_rejected", *TEAM_PROBLEMS}:
+            db.execute("UPDATE meeting_dispatch_approvals SET usage_complete=1 WHERE meeting_id=?", (meeting["id"],))
             self._close(db, meeting["id"], result["problem"])
             self._notify_recording_block(db, meeting["id"])
             return
@@ -540,13 +639,27 @@ class MeetingWorkflow:
                  or meeting["problem"] == "model_unavailable")
         )
 
-    def reissue_notes(self, db, meeting):
+    def reissue_notes(self, db, meeting, *, candidate=None):
+        if ((meeting["sender"], meeting["chat"]) != (self.binding.sender, self.binding.chat)
+                or not self.can_reissue_notes(db, meeting)):
+            raise ValueError("此会议当前不可重新整理。")
         issues = self.store.load(meeting["notes"])["review_issues"] if meeting["notes"] else []
         feedback = [*issues, f"第 {meeting['note_revision'] + 1} 版重新校对，沿用原会议转录。"]
+        prepared = None
+        if candidate is not None:
+            # A corrected draft uses the same evidence and independent review as automatic generation.
+            artifact = self._transcript(db, meeting)["artifact"]
+            draft, changes, rejected = prepare_draft(candidate, self.store.load(artifact)["segments"])
+            if rejected or changes:
+                raise ValueError("补发稿仍有未核实的引文或字段。")
+            prepared = self.store.save(meeting["id"], "candidate-corrected", {
+                "meeting": number(meeting["id"]), **draft, "transcript": artifact,
+            })
+            trace(db, meeting["id"], "evidence_check", "pass", "corrected_candidate_verified")
         db.execute(
-            """UPDATE meetings SET closed=0, notes=NULL, quality=NULL, candidate=NULL, problem=NULL,
+            """UPDATE meetings SET closed=0, notes=NULL, quality=NULL, candidate=?, problem=NULL,
                attempt=1, feedback=?, note_revision=note_revision+1 WHERE id=?""",
-            (encode(feedback), meeting["id"]),
+            (prepared, encode(feedback), meeting["id"]),
         )
         trace(db, meeting["id"], "note_reissue", "pass", "reprocessed_flagged_note_from_final_transcript")
         self._advance(db, meeting["id"])
@@ -558,9 +671,8 @@ class MeetingWorkflow:
         transcript = self._transcript(db, meeting)
         segments = self.store.load(transcript["artifact"])["segments"]
         try:
-            draft = self.notes.generate(segments, json.loads(meeting["feedback"] or "[]"))
-            validate_draft(draft, segments)
-            draft = normalize_draft(draft)
+            raw = self.notes.generate(segments, json.loads(meeting["feedback"] or "[]"))
+            draft, changes, issues = prepare_draft(raw, segments)
         except TimeoutError:
             self._model_blocked(db, job)
             return "blocked"
@@ -570,9 +682,16 @@ class MeetingWorkflow:
             trace(db, meeting["id"], "generate", "fail", "invalid_candidate", model=self.notes.model, cost=self.notes.cost)
             self._revise_or_publish(db, meeting, transcript, {"title": "", "items": []}, issues)
             return
+        for change in changes:
+            trace(db, meeting["id"], "evidence_check", "pass" if change == "quote_spacing_restored" else "warn", change)
+        if issues:
+            trace(db, meeting["id"], "evidence_check", "warn", "unverified_items_excluded")
+            if not draft["items"]:
+                self._revise_or_publish(db, meeting, transcript, draft, issues)
+                return
         artifact = self.store.save(meeting["id"], f"candidate-{meeting['attempt']}", {
             "meeting": number(meeting["id"]), "title": draft["title"], "items": draft["items"],
-            "transcript": transcript["artifact"],
+            "transcript": transcript["artifact"], "evidence_issues": issues,
         })
         db.execute("UPDATE meetings SET candidate=? WHERE id=?", (artifact, meeting["id"]))
         trace(db, meeting["id"], "generate", "pass", "grounded_candidate_saved", model=self.notes.model, cost=self.notes.cost)
@@ -587,7 +706,7 @@ class MeetingWorkflow:
         candidate = self.store.load(meeting["candidate"])
         draft = {"title": candidate.get("title", ""), "items": candidate["items"]}
         try:
-            issues = self.notes.review(segments, draft)
+            issues = [*candidate.get("evidence_issues", []), *self.notes.review(segments, draft)]
         except TimeoutError:
             self._model_blocked(db, job)
             return "blocked"
@@ -611,9 +730,11 @@ class MeetingWorkflow:
     def _revise_or_publish(self, db, meeting, transcript, draft, issues):
         meeting_id = meeting["id"]
         if issues and meeting["attempt"] == 1:
+            # Keep the corrections requested on a manual retry through its review cycle.
+            previous = json.loads(meeting["feedback"] or "[]")
             db.execute(
                 "UPDATE meetings SET attempt=2, candidate=NULL, feedback=? WHERE id=?",
-                (encode(issues), meeting_id),
+                (encode([*previous, *issues]), meeting_id),
             )
         else:
             quality = "needs_review" if issues else "reviewed"
@@ -633,6 +754,10 @@ class MeetingWorkflow:
         self._advance(db, meeting_id)
 
     def _send(self, db, job, payload):
+        if job["job_key"].startswith("reply:project-meeting:"):
+            # A legacy archive digest queued before an upgrade is not a second set of minutes.
+            trace(db, job["meeting_id"], "delivery", "pass", "legacy_meeting_digest_suppressed")
+            return
         meeting_id = job["meeting_id"]
         meeting = self._meeting(db, meeting_id) if meeting_id is not None else None
         if payload["chat"] != self.binding.chat or (
@@ -640,6 +765,11 @@ class MeetingWorkflow:
         ):
             trace(db, meeting_id, "delivery", "fail", "recipient_binding_changed")
             return "blocked"
+        if payload.get("pending_event") and not db.execute(
+            "SELECT 1 FROM project_pending WHERE event_id=? AND owner=? AND chat=?",
+            (payload["pending_event"], self.binding.sender, self.binding.chat),
+        ).fetchone():
+            return
         scope = payload.get("thread_minutes_scope")
         if scope and (not self.thread_sync or not thread_minutes.still_available(
             db, self.binding.sender, scope["project_id"], self.thread_sync.thread_id,
@@ -653,9 +783,9 @@ class MeetingWorkflow:
             if not self._authorized(db, meeting):
                 trace(db, meeting_id, "delivery", "warn", "awaiting_grant")
                 return "paused"
-            if (payload.get("layout_version") is None and payload["note_page"] == 1 and meeting["notes"]
+            if (payload.get("layout_version") != 3 and payload["note_page"] == 1 and meeting["notes"]
                     and self.services.lookup(job["job_key"]) is None):
-                self._queue_note_pages(db, meeting, replace_queued=True)
+                self._queue_note(db, meeting, replace_queued=True)
                 payload = json.loads(db.execute("SELECT payload FROM jobs WHERE id=?", (job["id"],)).fetchone()[0])
             if payload["note_page"] > 1 and self.services.lookup(
                 note_job_key("notes", meeting, payload["note_page"] - 1)
@@ -672,10 +802,11 @@ class MeetingWorkflow:
             if payload.get("note_page"):
                 db.execute("UPDATE meetings SET problem='delivery_unknown' WHERE id=?", (meeting_id,))
             return "blocked"
-        if payload.get("note_page") and payload["note_page"] == payload["page_count"]:
+        if payload.get("note_page") and (payload.get("layout_version") == 3
+                                        or payload["note_page"] == payload["page_count"]):
             db.execute("UPDATE meetings SET closed=1 WHERE id=?", (meeting_id,))
             trace(db, meeting_id, "delivery", "pass", "delivered_to_origin_chat")
-            if self.project_tracker and meeting["project_id"]:
+            if self.project_tracker and meeting["project_id"] and "archive" not in self.store.load(meeting["notes"]):
                 version = meeting["note_revision"]
                 enqueue(db, f"project-meeting:{meeting_id}:{version}", "project_index", meeting_id,
                         {"chat": meeting["chat"], "version": version})
@@ -688,6 +819,7 @@ class MeetingWorkflow:
                                    (meeting["id"],)).fetchone()
             return "已退出这场会议" if confirmed else "已请求退出会议，等待 Zoom 确认"
         problems = {
+            **TEAM_PROBLEMS,
             "removed": "主持人已将我移出会议",
             "permission_denied": "这场会议未允许录制，无法生成纪要", "fatal": "这场会议未能完成代听",
             "meeting_requires_sign_in": "Zoom 要求登录，我未能加入这场会议",

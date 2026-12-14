@@ -8,7 +8,7 @@ from .live_receipts import LiveReceipts
 from .meeting import Binding, MeetingWorkflow, PRIVATE_SHORTCUTS
 from .recall import (
     CAPTURE_SECONDS, HOST_APPROVAL_CAPTURE_SECONDS, HOST_APPROVAL_WAITING_ROOM_SECONDS,
-    PROCESSING_SECONDS, provider_id, transcript_segments, zoom_url,
+    PROCESSING_SECONDS, is_personal_room, provider_id, resolve_zoom_invitation, transcript_segments,
 )
 from .recall_runtime import RecallPoller, RecallServices
 from .seatalk import ACK, SeaTalkSmoke
@@ -34,7 +34,7 @@ class LiveTrial(SeaTalkSmoke):
         if host_approval and recall.recording_limit_seconds > HOST_APPROVAL_CAPTURE_SECONDS:
             raise ValueError(f"host approval trial recording cannot exceed {HOST_APPROVAL_CAPTURE_SECONDS} seconds")
         super().__init__(inbox_path, config, client=client)
-        self.url = zoom_url(url)
+        self.url = resolve_zoom_invitation(url)
         self.recall = recall
         self.host_approval = host_approval
         self.host_session_limit = (
@@ -160,7 +160,7 @@ class LiveTrial(SeaTalkSmoke):
             return 200, ACK, False
         command = content.strip()
         dispatch = command in (self.url, START_COMMAND)
-        if not dispatch and not (
+        if not dispatch and not is_personal_room(command) and not (
             self.workflow.project_research or self.workflow.project_tracker
             or command in ("/会议", "/help") or command.startswith("/会议 ")
             or command in PRIVATE_SHORTCUTS

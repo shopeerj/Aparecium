@@ -2,12 +2,59 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mtgbuddy.dry_run import chat_event, workflow_for
+from mtgbuddy.dry_run import BINDING, ZOOM_URL, chat_event, workflow_for
 from mtgbuddy.project_replay import replay_project
 from mtgbuddy.skills.project_progress.tracker import _conflict, _decisions, _validate
 
 
 class ProjectTrackingTests(unittest.TestCase):
+    def test_repeated_invitation_and_queued_notes_advance_one_selection_at_a_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            workflow = workflow_for(Path(root), projects=True)
+
+            def chat(event_id, text):
+                workflow.store.accept("seatalk", chat_event(event_id, text))
+                workflow.drain()
+                return workflow.services.receipts("send")[-1]["text"]
+
+            chat("create", "「新建项目 Atlas」")
+            chat("note", "「第一条备注」")
+            self.assertIn("第一条备注", chat("invite", ZOOM_URL))
+            self.assertIn("已在等待", chat("repeat", ZOOM_URL))
+            self.assertIn("Zoom 会议邀请", chat("pick-note", "1"))
+            chat("pick-meeting", "1")
+            self.assertEqual(len(workflow.services.receipts("dispatch")), 1)
+            self.assertIn("仍在处理", chat("resend", ZOOM_URL))
+            self.assertIn("没有待选项目", chat("extra-number", "1"))
+            chat("third", "跳过这个")
+            chat("fourth", "最后一条")
+            self.assertIn("最后一条", chat("cancel", "「取消这条」"))
+            chat("pick-last", "1")
+            with workflow.store.connect() as db:
+                self.assertEqual([row[0] for row in db.execute("SELECT content FROM project_materials ORDER BY rowid")],
+                                 ["「第一条备注」", "最后一条"])
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM project_pending").fetchone()[0], 0)
+
+    def test_old_duplicate_invites_are_consumed_together_without_touching_a_note(self):
+        with tempfile.TemporaryDirectory() as root:
+            workflow = workflow_for(Path(root), projects=True)
+            for event_id, text in (("new", "新建项目 Atlas"), ("invite", ZOOM_URL)):
+                workflow.store.accept("seatalk", chat_event(event_id, text))
+                workflow.drain()
+            with workflow.store.connect(write=True) as db:
+                for event_id, content in (("duplicate", ZOOM_URL), ("note", "保留这条")):
+                    db.execute("INSERT INTO project_pending(owner,chat,event_id,content) VALUES(?,?,?,?)",
+                               (BINDING.sender, BINDING.chat, event_id, content))
+            workflow.store.accept("seatalk", chat_event("scoped", f"Atlas：{ZOOM_URL}"))
+            workflow.drain()
+            self.assertEqual(len(workflow.services.receipts("dispatch")), 1)
+            with workflow.store.connect() as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT content FROM project_pending")], ["保留这条"])
+            workflow.store.accept("seatalk", chat_event("next", "1"))
+            workflow.drain()
+            with workflow.store.connect() as db:
+                self.assertEqual(db.execute("SELECT content FROM project_materials").fetchone()[0], "保留这条")
+
     def test_first_batch_http_replay(self):
         with tempfile.TemporaryDirectory() as root:
             replies = replay_project(Path(root))

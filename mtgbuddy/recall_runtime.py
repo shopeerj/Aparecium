@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from .live_receipts import ProviderFailure
 from .recall import PROCESSING_SECONDS, RecallError, bot_seconds, end_reason, provider_id, recording_seconds, transcript_segments
 from .seatalk import SeaTalkError
+from .team_credit import BOT_RATE, TEXT_RATE, UNITS_PER_CENT
 from .webhooks import AUTO_RECORDING_CHECK_FAILED, EMPTY_TRANSCRIPT, validate_event
 from .zoom_oauth import ZoomError
 
@@ -14,8 +15,11 @@ POLL_INTERVAL = 5
 
 class RecallServices:
     def __init__(self, receipts, recall, seatalk, owner, zoom_recording=None, *, host_approval=False,
-                 shop_agent_recording=False):
+                 shop_agent_recording=False, team_credit=None):
         self.receipts = receipts
+        self.team_credit = team_credit
+        # Each private workflow owns this name, even when its Recall client is shared.
+        self.bot_name = None
         self.recall = recall
         self.seatalk = seatalk
         self.owner = owner
@@ -48,10 +52,19 @@ class RecallServices:
                     except ZoomError as error:
                         problem = "zoom_recording_not_authorized" if error.unauthorized else "zoom_recording_unavailable"
                         return {"problem": problem}, None
-                bot_id = self.recall.create(payload["zoom_url"], join_token_url=token_url,
+                limits = {}
+                if self.bot_name:
+                    limits["bot_name"] = self.bot_name
+                if self.team_credit:
+                    seconds, problem = self.team_credit.quote(payload["zoom_url"], reserve_id=payload["team_dispatch"])
+                    if problem:
+                        return {"problem": problem}, {"billing": "not_dispatched", "reason": problem}
+                    limits["credit_limit_seconds"] = seconds
+                bot_id = self.recall.create(payload["zoom_url"], join_token_url=token_url, **limits,
                                             host_approval=self.host_approval,
                                             shop_agent_recording=self.shop_agent_recording)
-                return {"bot_id": bot_id}, {"billing": "awaiting_recording_duration"}
+                return {"bot_id": bot_id}, {"billing": "awaiting_recording_duration",
+                                            "credit_limit_seconds": limits.get("credit_limit_seconds")}
             if kind == "leave":
                 self.recall.leave(payload["bot_id"])
                 return {"accepted": True}, None
@@ -65,9 +78,12 @@ class RecallServices:
             raise ProviderFailure(str(error), uncertain=error.uncertain) from None
         except RecallError as error:
             # An invalid response might be from a request that already created a bot.
-            rejected = str(error).startswith(("http_400", "http_401", "http_403", "http_404"))
+            rejected = str(error) in ("http_400", "http_401", "http_402", "http_403", "http_404", "http_422", "http_429")
             if kind == "dispatch" and rejected:
-                return {"problem": "recall_dispatch_rejected"}, {"billing": "not_dispatched", "reason": str(error)}
+                if self.team_credit:
+                    self.team_credit.reject(payload["team_dispatch"], str(error))
+                reason = "credit_exhausted" if str(error) == "http_402" else "recall_dispatch_rejected"
+                return {"problem": reason}, {"billing": "not_dispatched", "reason": str(error)}
             raise ProviderFailure(str(error), uncertain=not rejected) from None
         raise ValueError("invalid Recall workflow operation")
 
@@ -150,6 +166,11 @@ class RecallPoller:
         if self.trial_deadline is not None:
             return False
         with self.workflow_store.connect(write=True) as db:
+            credit = self.workflow.binding.team_credit
+            if credit:
+                identifier = db.execute("SELECT approval_id FROM meeting_dispatch_approvals WHERE meeting_id=?",
+                                        (meeting["id"],)).fetchone()[0]
+                credit.settle(identifier, self.receipts.usage(f"recall:usage:{meeting['bot_id']}"))
             db.execute("UPDATE meeting_dispatch_approvals SET usage_complete=1 WHERE meeting_id=?", (meeting["id"],))
         return True
 
@@ -184,7 +205,7 @@ class RecallPoller:
         if runtime is not None and transcript_time is not None:
             self.receipts.record(f"recall:usage:{bot_id}", "recall", {
                 "bot_active_seconds": runtime, "transcription_seconds_estimate": transcript_time,
-                "usd_estimate": round((runtime * 0.50 + transcript_time * 0.15) / 3600, 6),
+                "usd_estimate": round((runtime * BOT_RATE + transcript_time * TEXT_RATE) / (100 * UNITS_PER_CENT), 6),
                 "billing": "public_metered_estimate_actual_workspace_charge_unavailable",
             })
 

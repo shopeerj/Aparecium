@@ -31,6 +31,12 @@ class LiveReceipts:
     def recorded(self, operation):
         return self.state(operation) is not None
 
+    def usage(self, operation):
+        with self.store.connect() as db:
+            row = db.execute("SELECT usage FROM live_receipts WHERE operation=? AND state='done'",
+                             (operation,)).fetchone()
+        return json.loads(row["usage"]) if row and row["usage"] else {}
+
     def state(self, operation):
         with self.store.connect() as db:
             row = db.execute("SELECT state FROM live_receipts WHERE operation=?", (operation,)).fetchone()

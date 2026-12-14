@@ -1,9 +1,14 @@
-"""Load the SeaTalk secret through a native helper, never through shell arguments."""
+"""Load credentials through separate native helpers, never through shell arguments."""
 import subprocess
 from pathlib import Path
 
 
-def app_secret(helper, app_id, *, store=None):
+def recall_key(helper, app_id, *, store=None):
+    executable = Path(helper).with_name("mtgbuddy-recall-keychain")
+    return app_secret(executable, app_id, store=store, label="Recall Tokyo API Key")
+
+
+def app_secret(helper, app_id, *, store=None, label="Aparecium App Secret"):
     executable = Path(helper).resolve()
     action = "read" if store is None else "write"
     try:
@@ -17,14 +22,14 @@ def app_secret(helper, app_id, *, store=None):
     if result.returncode:
         diagnostic = result.stderr.decode("ascii", errors="ignore").strip()
         if diagnostic == "macOS Keychain status: -25300":
-            raise ValueError("Aparecium App Secret has not been saved in macOS Keychain")
-        raise ValueError("macOS Keychain rejected access to the Aparecium App Secret")
+            raise ValueError(f"{label} has not been saved in macOS Keychain")
+        raise ValueError(f"macOS Keychain rejected access to the {label}")
     if store is None:
         try:
             secret = result.stdout.decode("utf-8")
         except UnicodeError:
-            raise ValueError("invalid Aparecium App Secret in macOS Keychain") from None
+            raise ValueError(f"invalid {label} in macOS Keychain") from None
         if not secret.strip():
-            raise ValueError("Aparecium App Secret is empty")
+            raise ValueError(f"{label} is empty")
         return secret
     return None
