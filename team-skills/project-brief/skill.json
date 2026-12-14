@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "command": "项目简报",
+  "sections": ["decisions", "risks", "tasks"]
+}

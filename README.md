@@ -2,6 +2,19 @@
 
 Aparecium 是运行在本机的 SeaTalk 会议助手。它支持 Zoom 代听、纪要回传、项目归档，以及按项目查询进展、待办和原话。Python 模块名为 `mtgbuddy`。
 
+## 团队从这里开始
+
+把仓库链接交给 Codex，描述你希望在私聊里看到什么。先读 [AGENTS.md](AGENTS.md)、[系统地图](docs/architecture.md) 和 [贡献指南](CONTRIBUTING.md)。仓库内附 [Codex 开发指引](.agents/skills/aparecium-skill/SKILL.md)，无需配置真实账号即可离线验证。
+
+团队只可增删改查 `team-skills/<slug>/skill.json`，通过本人的 Fork 提草稿 PR，由 RJ [审核和决定合入](docs/maintainer.md)。内置 Python、鉴权、部署和审核机制仅由 RJ 维护。[设计取舍](docs/skill-boundary.md)
+
+```sh
+python3 -m mtgbuddy.skill_check
+python3 -m mtgbuddy.skill_check --demo 项目简报
+```
+
+在启用项目跟踪的私聊，发送 `/help` 查看当前可用的项目快捷查询。例如 `/项目简报 Atlas` 按设定顺序展示结论和分歧、风险及待办，并保留原文出处。示例清单如已删除，可用第一条命令查看当前清单。
+
 ## 跑通模拟会议
 
 在项目目录用 Python 3.9 或更新版本运行回放和测试。会议回放使用本机模拟服务。
@@ -240,7 +253,7 @@ python3 -m mtgbuddy trial --state-dir .local/trial-auto-01 --recording-limit-sec
 
 平台启用 `user_enter_chatroom_with_bot` 后，本人首次进入私聊会收到一次欢迎语。常驻服务与单场联调共用本机欢迎记录，重进私聊或重启服务不会重复发送。 [SeaTalk 私聊进入事件](https://open.seatalk.io/docs/user_enter_chatroom_with_bot)
 
-在 Aparecium 私聊发送 `/help` 可查看发起代听、添加材料、查项目和同步讨论的操作示例。常驻指南始终显示会议用法，并说明每场派会前需登记授权。查看和重试已有纪要可在单场 Recall 配置清理后继续使用。PDF、外部链接、线程和群聊的说明随对应能力启用。
+在 Aparecium 私聊发送 `/help` 可查看发起代听、添加材料、查项目和同步讨论的操作示例。常驻指南按派会模式说明团队共享额度或单场登记流程。查看和重试已有纪要可在单场 Recall 配置清理后继续使用。PDF、外部链接、线程、群聊和团队 Skill 的说明随对应能力启用。
 
 私聊纪要按「01｜会议背景、02｜关键结论、03｜待确认问题、04｜行动项」展示。正文标明方案或目标，行动项标注负责人、预计完成时间和状态。有可靠记录时显示北京时间和可识别发言者，末尾注明转录来源。每一版仅主动投递一条消息，项目归属和分歧提醒并入纪要，手动导入材料仍有独立回执。短纪要使用 SeaTalk 卡片，长纪要首条注明页数和继续阅读方式。用「查看纪要」查询最近一场，发送 `/会议 纪要 第2页` 继续查看。
 

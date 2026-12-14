@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
+from . import team_skills
 from .recall import RecallApproval, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
 from .skills.project_progress import thread_minutes
@@ -74,6 +75,15 @@ class MeetingWorkflow:
             ))
         if self.project_research or self.project_tracker:
             sections.append(project_progress.QUERY_GUIDE)
+        self.team_views = {}
+        if projects and self.project_tracker:
+            try:
+                self.team_views = team_skills.load_views()
+            except (ValueError, OSError):
+                with store.connect(write=True) as db:
+                    trace(db, None, "team_skill", "fail", "invalid_catalog", cost=0)
+            if self.team_views:
+                sections.append(team_skills.guide(self.team_views))
         if self.thread_sync:
             title, body = THREAD_GUIDE
             if self.thread_sync.reader:
@@ -218,6 +228,13 @@ class MeetingWorkflow:
         if command in ("/help", "/会议", "/会议 帮助"):
             self._reply(db, job, event, self.guide, card_title=PRIVATE_GUIDE_TITLE)
             return
+        if self.team_views and command.startswith("/") and not upload:
+            name, *arguments = command.split(maxsplit=1)
+            if name in self.team_views:
+                reply = team_skills.answer(db, self.project_tracker, self.binding.sender,
+                                           self.team_views[name], arguments[0] if arguments else "")
+                self._reply(db, job, event, reply)
+                return
         if self.thread_sync and self.thread_sync.manages(command):
             self._reply(db, job, event, self.thread_sync.command(db, command, event["id"]))
             return
