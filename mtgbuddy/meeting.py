@@ -427,15 +427,22 @@ class MeetingWorkflow:
                             or meeting["sender"] != self.binding.sender or meeting["chat"] != self.binding.chat):
                         return
                     retry = payload.get("archive_retry", False)
+                    if (retry or "archive_topics" in payload) and payload.get("project_id") != meeting["project_id"]:
+                        return "blocked"
                     if retry and (not meeting["closed"] or not self._authorized(db, meeting)
-                                  or meeting["project_id"] != payload["project_id"]
                                   or not db.execute("SELECT 1 FROM jobs WHERE job_key=? AND state='done'",
                                                     (note_job_key("notes", meeting, 1),)).fetchone()):
                         return "blocked"
 
                     def interpret(evidence, topics, **kwargs):
+                        # Freeze hints before submitting. Concurrent notes must not turn a
+                        # completed call into a different request on resume or restart.
+                        if "archive_topics" not in payload:
+                            payload.update(project_id=meeting["project_id"], archive_topics=topics)
+                            db.execute("UPDATE jobs SET payload=? WHERE id=?", (encode(payload), job["id"]))
+                            raise _NotesPending
                         return self._notes_call(job, self.project_tracker.model.interpret_project,
-                                                evidence, topics, **kwargs)
+                                                evidence, payload["archive_topics"], **kwargs)
 
                     archive = self.project_tracker.index_meeting(db, meeting, payload["version"], self.binding.sender,
                                                                  retry=retry, run=interpret)

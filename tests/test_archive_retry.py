@@ -150,6 +150,45 @@ class ArchiveRetryTests(unittest.TestCase):
             updated = dict(records[0], source_key="note:later", origin={"kind": "note"}, status="已完成")
             self.assertFalse(_latest_actions([*records, updated]))
 
+    def test_concurrent_topic_change_does_not_restart_initial_call(self):
+        self._check_topic_change(restart=False)
+
+    def test_restart_after_timeout_with_new_topic_uses_original_receipt(self):
+        self._check_topic_change(restart=True)
+
+    def _check_topic_change(self, *, restart):
+        self.failures = 2
+        changed = False
+        with ThreadPoolExecutor(1) as pool:
+            self.pilot.workflow.notes_pool = pool
+            for _ in range(12):
+                self.drain()
+                pending = self.pilot.workflow.notes_pending
+                if not pending:
+                    break
+                pending[1].exception(timeout=2)
+                if self.calls == 1 and not changed:
+                    # A second source appears after the timeout receipt but before the worker resumes.
+                    with self.store.connect(write=True) as db:
+                        project = db.execute("SELECT id FROM projects").fetchone()[0]
+                        evidence = {"1": {"kind": "note", "at": "2026-12-09T14:20:00+08:00", "offset": 0,
+                                          "text": "小林说第一轮已跑完，退款用例还没验。"}}
+                        items = FixtureProjectModel().interpret_project(evidence, [])
+                        self.assertTrue(items)
+                        db.execute("""INSERT INTO project_sources(project_id,source_key,version,state,evidence,statements)
+                                      VALUES (?, 'note:later', 1, 'indexed', ?, ?)""",
+                                   (project, encode(evidence), encode(items)))
+                    changed = True
+                    if restart:
+                        self.pilot = self.new()
+                        self.pilot.workflow.notes_pool = pool
+        self.assertTrue(changed)
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(sum("｜会议纪要" in text for text in self.sent), 1)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM project_sources WHERE source_key LIKE 'meeting:%'").fetchone()[0],
+                             "failed")
+
     def test_background_timeout_and_retry(self):
         workflow = self.pilot.workflow
         with ThreadPoolExecutor(1) as pool:
