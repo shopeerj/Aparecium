@@ -64,6 +64,8 @@ def _source_prefix(binding):
 
 
 def _retire(db, binding):
+    db.execute("DELETE FROM project_thread_review WHERE owner=? AND binding_key=?",
+               (binding["owner"], binding["binding_key"]))
     db.execute(
         """INSERT OR IGNORE INTO project_unavailable_files(project_id,source_key)
            SELECT project_id,source_key FROM project_sources WHERE project_id=? AND source_key LIKE ?""",
@@ -74,6 +76,8 @@ def _retire(db, binding):
 
 
 def _withdraw_offers(db, owner, group, timestamp):
+    db.execute("DELETE FROM project_thread_review WHERE owner=? AND group_id=? AND sent_at<=?",
+               (owner, group, timestamp))
     for row in db.execute(
         "SELECT message_id FROM project_thread_offer WHERE owner=? AND group_id=? AND sent_at<=?",
         (owner, group, timestamp),
@@ -180,7 +184,8 @@ class ThreadSync:
             if self.dynamic:
                 db.execute("UPDATE project_thread_binding SET mention_only=1 WHERE owner=? AND thread_id=?",
                            (self.owner, self.thread_id))
-            self._activate(db, offer["group_id"], offer["message_id"], max(now, offer["sent_at"]))
+            self._activate(db, offer["group_id"], offer["message_id"], offer["sent_at"],
+                           accept_from=max(now, offer["sent_at"]) + 1)
             return self._active_text(binding["name"])
         self._clear_offer(db)
         trace(db, None, "seatalk_thread", "pass", "owner_binding_requested")
@@ -189,8 +194,8 @@ class ThreadSync:
     def _pending_text(self, name):
         if self.dynamic:
             return (f"**{detail_text(name)}｜已登记 SeaTalk 线程**\n\n"
-                    "请在目标线程中提及我，并在「绑定」后附上根消息链接。确认后只同步新回复。\n\n"
-                    f"@Aparecium 绑定 {_link(self.thread_id)}")
+                    "在目标线程发「@Aparecium 绑定」，再按私聊提示确认。已提及过我可发「线程状态」继续。\n\n"
+                    f"{_link(self.thread_id)}")
         return (f"**{detail_text(name)}｜已登记 SeaTalk 线程**\n\n"
                 "SeaTalk 推送该线程的新消息后，我会确认同步已开始。"
                 "如果这个线程还没有提及过我，请在其中发送「@Aparecium 绑定」。\n\n"
@@ -330,13 +335,19 @@ class ThreadSync:
         trace(db, None, "seatalk_thread", "pass", "owner_mention_received")
         return True
 
-    def _activate(self, db, group, mid, sent):
+    def _activate(self, db, group, mid, sent, *, accept_from=None):
+        # Revocation compares against the proof time, even when a later DM starts intake.
+        since = sent if accept_from is None else accept_from
+        db.execute("""DELETE FROM project_thread_review WHERE owner=? AND
+                      ((group_id=? AND callback_id=?) OR binding_key IN
+                       (SELECT binding_key FROM project_thread_binding WHERE owner=? AND thread_id=?))""",
+                   (self.owner, group, self.callback_thread_id, self.owner, self.thread_id))
         db.execute(
             """UPDATE project_thread_binding SET group_id=?, state='active', nonce=NULL, expires=NULL,
                bound_at=?, binding_message=?, callback_thread_id=?,
                since=CASE WHEN ? THEN MAX(since, ?) ELSE since END
                WHERE owner=? AND thread_id=?""",
-            (group, sent, mid, self.callback_thread_id, self.dynamic, sent, self.owner, self.thread_id),
+            (group, sent, mid, self.callback_thread_id, self.dynamic, since, self.owner, self.thread_id),
         )
         self._clear_offer(db)
         trace(db, None, "seatalk_thread", "pass", "owner_binding_verified")

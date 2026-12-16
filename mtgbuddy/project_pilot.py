@@ -9,7 +9,7 @@ from .meeting import Binding, MeetingWorkflow
 from .project_replay import SAMPLE_MEETINGS, sample_events
 from .recall_runtime import RecallPoller, RecallServices
 from .seatalk import ACK, SeaTalkError, SeaTalkSmoke, attachment_path
-from .skills.project_progress import thread_minutes
+from .skills.project_progress import thread_confirmation, thread_minutes
 from .skills.project_progress.thread_registry import ThreadRegistry
 from .skills.project_progress.groups import GroupSync
 from .skills.project_progress.threads import EVENTS as THREAD_EVENTS, MENTION, REMOVED, ThreadSync
@@ -89,6 +89,8 @@ class ProjectPilot(SeaTalkSmoke):
         ) if thread_link else None
         if multi_thread:
             self.thread_sync = ThreadRegistry(self.owner, self.thread_sync)
+            with self.workflow_store.connect(write=True) as db:
+                thread_confirmation.recover(db, self.owner)
         self.group_sync = GroupSync(self.owner, group_profile, self.client.group_page) if group_profile is not None else None
         self.workspace = str(state_dir.resolve())
         services = (RecallServices(receipts, recall, self.client, self.owner, shop_agent_recording=True,

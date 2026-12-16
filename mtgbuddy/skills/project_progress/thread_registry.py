@@ -1,11 +1,12 @@
 """Route a private user's commands and signed events to one verified thread at a time."""
+import hashlib
 import re
 import time
 
 from ...seatalk import RESOURCE_ID
 from ...storage import enqueue
 from ..meeting_notes import detail_text
-from . import _THREAD_CONTROL, _THREAD_MINUTES
+from . import _THREAD_CONTROL, _THREAD_MINUTES, thread_confirmation
 from .threads import (
     MENTION, REMOVED, ThreadSync, _BIND, _MENTION_BIND, _binding, _epoch, _link,
     _message_body, _mentioned, _withdraw_offers, thread_root,
@@ -17,11 +18,16 @@ _STATE = {"pending": "待确认", "active": "同步中", "paused": "已暂停"}
 _GUIDE = (
     "同步 SeaTalk 线程",
     "- **私聊绑定**　发「项目名：绑定 根消息链接」或「绑定 根消息链接」再选项目。可重复添加。\n"
-    "- **确认同步**　在目标线程发「@Aparecium 绑定 根消息链接」。确认后自动同步普通回复。\n"
+    "- **确认同步**　在目标线程发「@Aparecium 绑定」，回私聊核对链接并回复「确认」。已提及可发「线程状态」继续确认，多条时按提示发「确认绑定 2」。\n"
     "- **线程内发起**　发「@Aparecium 绑定到 项目名」或「@Aparecium 绑定」再回私聊选项目。\n"
     "- **总结**　发「线程状态」查序号，再发「项目名：线程纪要 2」。只有一条时可省略序号。\n"
     "- **管理**　发「暂停线程同步 2」「继续线程同步 2」或「解绑线程 2」。",
 )
+
+
+def _removal_key(group):
+    # Event order is not guaranteed. Keep only the last removal time for this group.
+    return "thread_removed:" + hashlib.sha256(group.encode()).hexdigest()
 
 
 class ThreadRegistry:
@@ -119,13 +125,16 @@ class ThreadRegistry:
                     return str(error)
                 rows = [r for r in rows if r["thread_id"] == root]
         if action == "线程状态":
-            return self._list(rows, "**线程状态**")
+            question = thread_confirmation.prompt(self, db, "reply:seatalk:" + event_id,
+                                                  slots={r["slot"] for r in rows}, listed=True)
+            return self._list(rows, "**线程状态**") + ("\n\n" + question if question else "")
         if len(rows) != 1:
             return self._list(rows, f"请选择一条线程，在「{action}」后加空格和下方序号。")
         row = rows[0]
         if minutes:
             if not project or row["state"] == "pending":
-                return "该线程尚未确认同步。请先在目标线程完成绑定。"
+                question = thread_confirmation.prompt(self, db, "reply:seatalk:" + event_id, slots={row["slot"]})
+                return question or "该线程尚未确认同步。请在目标线程发「@Aparecium 绑定」，再按私聊提示确认。"
             enqueue(db, f"thread-minutes:{event_id}", "project_thread_minutes", payload={
                 "chat": self.owner, "project_id": project["id"], "thread_id": row["thread_id"],
                 "binding_key": row["binding_key"],
@@ -161,6 +170,9 @@ class ThreadRegistry:
         if kind == REMOVED:
             if not _epoch(timestamp):
                 return False
+            db.execute("""INSERT INTO settings(name,value) VALUES(?,?)
+                          ON CONFLICT(name) DO UPDATE SET value=MAX(value,excluded.value)""",
+                       (_removal_key(group), timestamp))
             changed = False
             for row in self._rows(db):
                 if row["group_id"] == group:
@@ -176,6 +188,8 @@ class ThreadRegistry:
         callback, mid, sent = msg.get("thread_id"), msg.get("message_id"), msg.get("message_sent_time")
         if (not _epoch(sent) or not all(isinstance(v, str) and RESOURCE_ID.fullmatch(v)
                                        for v in (callback, mid)) or mid == callback):
+            return False
+        if db.execute("SELECT 1 FROM settings WHERE name=? AND value>=?", (_removal_key(group), sent)).fetchone():
             return False
         tagged = kind == MENTION or _mentioned(msg)
         proof = _CONFIRM.fullmatch(body) if tagged else None
@@ -233,10 +247,6 @@ class ThreadRegistry:
         elif not pending and not mention[1] and db.execute(
             "SELECT 1 FROM project_thread_binding WHERE owner=? AND state='pending'", (self.owner,),
         ).fetchone():
-            enqueue(db, f"thread-prompt:{mid}", "send", payload={
-                "chat": self.owner,
-                "text": "无法核对这条讨论与已登记的链接。请在目标线程发「@Aparecium 绑定 根消息链接」。",
-            })
-            return True
+            return thread_confirmation.request(self, db, group, callback, mid, sent)
         sync = self._sync(root, route=(group, callback))
         return sync.receive(db, kind, timestamp, event)

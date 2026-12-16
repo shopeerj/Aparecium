@@ -10,7 +10,7 @@ from . import invitations, private_intent, team_skills
 from .private_guidance import Advice, PrivateGuidance
 from .recall import RecallApproval, RoomUnavailable, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
-from .skills.project_progress import thread_minutes
+from .skills.project_progress import thread_confirmation, thread_minutes
 from .skills.meeting_notes import FixtureNotes, detail_text, pages, prepare_draft, private_text, redact
 from .skills.project_progress import SelectedMeeting, route as route_project
 from .skills.project_progress.groups import GUIDE_SECTION as GROUP_GUIDE
@@ -265,6 +265,12 @@ class MeetingWorkflow:
             trace(db, None, "seatalk_binding", "fail", "unbound_sender_or_chat")
             return
         ticket = invitations.take_choice(db, self.binding)
+        if (self.thread_sync and self.thread_sync.multi and not event.get("pdf")
+                and "thread_project" not in event and job["job_key"] == "seatalk:" + event["id"]):
+            answer = thread_confirmation.answer(self.thread_sync, db, job, event["text"].strip())
+            if answer is not None:
+                self._reply(db, job, event, answer)
+                return
         confirmation = invitations.take_confirmation(db, self.binding, event["text"].strip(), selecting=bool(ticket))
         if confirmation is not None:
             if isinstance(confirmation, str):
