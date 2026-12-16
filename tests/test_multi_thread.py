@@ -329,7 +329,8 @@ class MultiThreadTests(unittest.TestCase):
             run.event(port, message("early", "样例提前", START, thread="opaque"))
             run.now += 3
             self.assertIn("已绑定", run.chat(port, "确认"))
-            self.assertEqual(run.rows()[0]["since"], run.now)
+            self.assertEqual(run.rows()[0]["since"], run.now + 1)
+            run.event(port, message("same-second", "样例同秒", run.now, thread="opaque"))
             run.event(port, message("late", "样例延迟", START+1, thread="opaque"))
             run.event(port, message("wrong", "样例错群", run.now+1, thread="opaque"), group="another")
             run.event(port, message("right", "样例正确", run.now+1, thread="opaque"))
@@ -401,6 +402,7 @@ class MultiThreadTests(unittest.TestCase):
             run.submit(port, REMOVED, {"group_id": GROUP})
             run.chat(port, "确认绑定 1")
             self.assertEqual(run.rows()[0]["state"], "pending")
+            run.now += 1
             run.prove(port, "C")
             run.chat(port, "解绑线程 1")
             run.chat(port, "Atlas: 绑定 " + FIRST)
@@ -512,3 +514,40 @@ class MultiThreadTests(unittest.TestCase):
             self.assertIn("未找到", run.chat(port, "Old: 查看原文 新讨论"))
             self.assertIn("新讨论", run.chat(port, "New: 查看原文 新讨论"))
             self.assertEqual(run.reads, [])
+
+    def test_unseen_pre_removal_mention_arriving_after_restart_is_not_new_access(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Atlas")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            run.now += 5
+            run.submit(port, REMOVED, {"group_id": GROUP})
+        with run.team() as port:
+            run.now += 2
+            for offset in (1, 5):
+                stale = message("late-" + str(offset), "@Aparecium 绑定", START+offset, thread="opaque")
+                run.event(port, stale, kind=MENTION)
+                run.chat(port, "确认绑定 1")
+                self.assertEqual(run.rows()[0]["state"], "pending")
+            run.prove(port, "opaque", mid="fresh")
+            self.assertIn("已绑定", run.chat(port, "确认"))
+
+    def test_delayed_removal_compares_to_mention_instead_of_later_private_reply(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Atlas")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            run.prove(port, "opaque")
+            run.now += 8
+            run.chat(port, "确认")
+            self.assertEqual(run.rows()[0]["state"], "active")
+            run.now = START + 3  # Removal happened between mention and DM but arrived last.
+            run.submit(port, REMOVED, {"group_id": GROUP})
+            self.assertEqual(run.rows(), [])
+            run.now = START + 10
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            run.prove(port, "opaque", mid="after-rejoin")
+            self.assertIn("已绑定", run.chat(port, "确认"))
+            run.now = START + 3
+            run.submit(port, REMOVED, {"group_id": GROUP})
+            self.assertEqual(run.rows()[0]["state"], "active")

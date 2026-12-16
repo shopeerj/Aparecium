@@ -1,4 +1,5 @@
 """Route a private user's commands and signed events to one verified thread at a time."""
+import hashlib
 import re
 import time
 
@@ -22,6 +23,11 @@ _GUIDE = (
     "- **总结**　发「线程状态」查序号，再发「项目名：线程纪要 2」。只有一条时可省略序号。\n"
     "- **管理**　发「暂停线程同步 2」「继续线程同步 2」或「解绑线程 2」。",
 )
+
+
+def _removal_key(group):
+    # Event order is not guaranteed. Keep only the last removal time for this group.
+    return "thread_removed:" + hashlib.sha256(group.encode()).hexdigest()
 
 
 class ThreadRegistry:
@@ -164,6 +170,9 @@ class ThreadRegistry:
         if kind == REMOVED:
             if not _epoch(timestamp):
                 return False
+            db.execute("""INSERT INTO settings(name,value) VALUES(?,?)
+                          ON CONFLICT(name) DO UPDATE SET value=MAX(value,excluded.value)""",
+                       (_removal_key(group), timestamp))
             changed = False
             for row in self._rows(db):
                 if row["group_id"] == group:
@@ -179,6 +188,8 @@ class ThreadRegistry:
         callback, mid, sent = msg.get("thread_id"), msg.get("message_id"), msg.get("message_sent_time")
         if (not _epoch(sent) or not all(isinstance(v, str) and RESOURCE_ID.fullmatch(v)
                                        for v in (callback, mid)) or mid == callback):
+            return False
+        if db.execute("SELECT 1 FROM settings WHERE name=? AND value>=?", (_removal_key(group), sent)).fetchone():
             return False
         tagged = kind == MENTION or _mentioned(msg)
         proof = _CONFIRM.fullmatch(body) if tagged else None

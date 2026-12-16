@@ -180,6 +180,7 @@ def answer(registry, db, job, text):
     ).fetchone():
         return "这条讨论已有其他登记。请发「线程状态」核对归属。"
     sync = registry._sync(row["thread_id"], route=(group, callback))
-    sync._activate(db, group, row["message_id"], max(now, row["sent_at"]))
+    # The provider only reports whole seconds. Exclude the ambiguous second of the DM.
+    sync._activate(db, group, row["message_id"], row["sent_at"], accept_from=max(now, row["sent_at"]) + 1)
     trace(db, None, "seatalk_thread", "pass", "private_confirmation_accepted", cost=0)
     return sync._active_text(row["name"])

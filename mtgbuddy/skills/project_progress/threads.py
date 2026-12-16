@@ -184,7 +184,8 @@ class ThreadSync:
             if self.dynamic:
                 db.execute("UPDATE project_thread_binding SET mention_only=1 WHERE owner=? AND thread_id=?",
                            (self.owner, self.thread_id))
-            self._activate(db, offer["group_id"], offer["message_id"], max(now, offer["sent_at"]))
+            self._activate(db, offer["group_id"], offer["message_id"], offer["sent_at"],
+                           accept_from=max(now, offer["sent_at"]) + 1)
             return self._active_text(binding["name"])
         self._clear_offer(db)
         trace(db, None, "seatalk_thread", "pass", "owner_binding_requested")
@@ -334,7 +335,9 @@ class ThreadSync:
         trace(db, None, "seatalk_thread", "pass", "owner_mention_received")
         return True
 
-    def _activate(self, db, group, mid, sent):
+    def _activate(self, db, group, mid, sent, *, accept_from=None):
+        # Revocation compares against the proof time, even when a later DM starts intake.
+        since = sent if accept_from is None else accept_from
         db.execute("""DELETE FROM project_thread_review WHERE owner=? AND
                       ((group_id=? AND callback_id=?) OR binding_key IN
                        (SELECT binding_key FROM project_thread_binding WHERE owner=? AND thread_id=?))""",
@@ -344,7 +347,7 @@ class ThreadSync:
                bound_at=?, binding_message=?, callback_thread_id=?,
                since=CASE WHEN ? THEN MAX(since, ?) ELSE since END
                WHERE owner=? AND thread_id=?""",
-            (group, sent, mid, self.callback_thread_id, self.dynamic, sent, self.owner, self.thread_id),
+            (group, sent, mid, self.callback_thread_id, self.dynamic, since, self.owner, self.thread_id),
         )
         self._clear_offer(db)
         trace(db, None, "seatalk_thread", "pass", "owner_binding_verified")
