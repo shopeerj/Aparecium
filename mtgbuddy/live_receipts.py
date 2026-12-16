@@ -45,11 +45,15 @@ class LiveReceipts:
     def perform(self, operation, provider, callback):
         with self.store.connect(write=True) as db:
             prior = db.execute(
-                "SELECT state, result FROM live_receipts WHERE operation=?", (operation,),
+                "SELECT state, result, failure FROM live_receipts WHERE operation=?", (operation,),
             ).fetchone()
             if prior:
                 if prior["state"] == "done":
                     return json.loads(prior["result"])
+                # Preserve a completed local timeout across workflow rollback. Never replay the original call.
+                if (operation.startswith("codex:project-interpretation:") and prior["state"] == "uncertain"
+                        and prior["failure"] == "codex_timeout"):
+                    raise TimeoutError("codex_timeout")
                 raise TimeoutError("provider operation needs reconciliation")
             db.execute(
                 "INSERT INTO live_receipts(operation,provider,state,started_at) VALUES (?,?,?,?)",

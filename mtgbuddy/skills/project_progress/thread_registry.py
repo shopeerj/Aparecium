@@ -6,10 +6,10 @@ import time
 from ...seatalk import RESOURCE_ID
 from ...storage import enqueue
 from ..meeting_notes import detail_text
-from . import _THREAD_CONTROL, _THREAD_MINUTES, thread_confirmation
+from . import _THREAD_CONTROL, _THREAD_MINUTES, thread_confirmation, thread_minutes
 from .threads import (
     MENTION, REMOVED, ThreadSync, _BIND, _MENTION_BIND, _binding, _epoch, _link,
-    _message_body, _mentioned, _withdraw_offers, thread_root,
+    _message_body, _mentioned, _source_prefix, _withdraw_offers, thread_root,
 )
 
 
@@ -20,7 +20,7 @@ _GUIDE = (
     "- **私聊绑定**　发「项目名：绑定 根消息链接」或「绑定 根消息链接」再选项目。可重复添加。\n"
     "- **确认同步**　在目标线程发「@Aparecium 绑定」，回私聊核对链接并回复「确认」。已提及可发「线程状态」继续确认，多条时按提示发「确认绑定 2」。\n"
     "- **线程内发起**　发「@Aparecium 绑定到 项目名」或「@Aparecium 绑定」再回私聊选项目。\n"
-    "- **总结**　发「线程状态」查序号，再发「项目名：线程纪要 2」。只有一条时可省略序号。\n"
+    "- **总结**　发「线程状态」查序号，再发「项目名：线程纪要 2」。只有一条时可省略序号。仅整理同步后收到的文字回复，不含绑定指令。\n"
     "- **管理**　发「暂停线程同步 2」「继续线程同步 2」或「解绑线程 2」。",
 )
 
@@ -135,6 +135,12 @@ class ThreadRegistry:
             if not project or row["state"] == "pending":
                 question = thread_confirmation.prompt(self, db, "reply:seatalk:" + event_id, slots={row["slot"]})
                 return question or "该线程尚未确认同步。请在目标线程发「@Aparecium 绑定」，再按私聊提示确认。"
+            if not db.execute(
+                """SELECT 1 FROM project_sources WHERE project_id=? AND state='indexed'
+                   AND instr(source_key, ?)=1 LIMIT 1""", (project["id"], _source_prefix(row)),
+            ).fetchone():
+                thread_minutes.record(db, None, False, "pass", "thread_has_no_messages")
+                return thread_minutes.empty_reply(row["name"], row["since"], row["state"], row["slot"])
             enqueue(db, f"thread-minutes:{event_id}", "project_thread_minutes", payload={
                 "chat": self.owner, "project_id": project["id"], "thread_id": row["thread_id"],
                 "binding_key": row["binding_key"],

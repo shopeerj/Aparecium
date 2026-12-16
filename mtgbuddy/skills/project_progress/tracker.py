@@ -180,7 +180,7 @@ class ProjectTracker:
         return self._index(db, row["project_id"], row["name"], f"note:{event_id}", 1, evidence, "reviewed",
                            accepted="Note saved." if english else "已记录这条备注。", english=english)
 
-    def index_meeting(self, db, meeting, version, owner):
+    def index_meeting(self, db, meeting, version, owner, *, retry=False, run=None):
         project = self._project(db, meeting["project_id"], owner)
         # A late indexing job must not overwrite a newer published edition.
         if meeting["note_revision"] != version or not meeting["notes"]:
@@ -201,14 +201,32 @@ class ProjectTracker:
             for entry in evidence.values():
                 entry["title"] += " · " + ("片段纪要" if quality == "partial" else "待复核纪要")
         source_key = f"meeting:{meeting['id']}"
-        self._index(db, project["id"], project["name"], source_key, version, evidence, quality,
-                    accepted="", meeting_id=meeting["id"])
+        if retry:
+            if not meeting["closed"] or meeting["sender"] != owner or meeting["chat"] != owner:
+                raise PermissionError("archive retry requires the original private chat")
+            failed = db.execute(
+                """SELECT evidence FROM project_sources WHERE project_id=? AND source_key=? AND version=?
+                   AND state='failed' AND fingerprint IS NULL""", (project["id"], source_key, version),
+            ).fetchone()
+            if not failed or json.loads(failed["evidence"]) != evidence:
+                return None
+        timed_out = self._index(db, project["id"], project["name"], source_key, version, evidence, quality,
+                                accepted="", meeting_id=meeting["id"], retry_meeting=retry, run=run)
         row = db.execute("SELECT state,statements FROM project_sources WHERE project_id=? AND source_key=? AND version=?",
                          (project["id"], source_key, version)).fetchone()
         topics = {item["topic"] for item in json.loads(row["statements"])}
         decisions = _decisions(self._statements(db, project["id"]))
         conflict = any(topic in topics and _conflict(positions) for topic, (_, positions) in decisions.items())
-        return {"project": project["name"], "indexed": row["state"] == "indexed", "conflict": conflict}
+        result = {"project": project["name"], "indexed": row["state"] == "indexed", "conflict": conflict}
+        if timed_out and not retry:
+            result["retry_timeout"] = True
+        return result
+
+    def save_archive(self, db, meeting, archive):
+        note = self.store.load(meeting["notes"])
+        note["archive"] = archive
+        saved = self.store.save(meeting["id"], "notes-v2", note)
+        db.execute("UPDATE meetings SET notes=? WHERE id=?", (saved, meeting["id"]))
 
     @staticmethod
     def _project(db, project_id, owner):
@@ -228,8 +246,8 @@ class ProjectTracker:
         return sorted(result, key=_order)
 
     def _index(self, db, project_id, name, source_key, version, evidence, quality, *, accepted, meeting_id=None,
-               fingerprint=None, english=False):
-        if db.execute(
+               fingerprint=None, english=False, retry_meeting=False, run=None):
+        if not retry_meeting and db.execute(
             "SELECT 1 FROM project_sources WHERE project_id=? AND source_key=? AND version=?",
             (project_id, source_key, version),
         ).fetchone():
@@ -240,23 +258,43 @@ class ProjectTracker:
             model_evidence = {ref: {key: value for key, value in entry.items() if key != "url"}
                               for ref, entry in evidence.items()}
             retry = {"attempt": [project_id, source_key, version]} if fingerprint is not None else {}
-            statements = _validate(self.model.interpret_project(model_evidence, topics, **retry), evidence, quality)
+            if retry_meeting:
+                retry = {"attempt": ["meeting-archive-retry", project_id, source_key, version]}
+            interpret = run or self.model.interpret_project
+            statements = _validate(interpret(model_evidence, topics, **retry), evidence, quality)
             state, outcome, reason = "indexed", "pass", "project_evidence_checked"
-        except (KeyError, TypeError, ValueError, TimeoutError):
+        except TimeoutError as error:
             statements = []
-            state, outcome, reason = "failed", "warn", "project_interpretation_unavailable"
-        db.execute(
-            """INSERT INTO project_sources(project_id,source_key,version,state,evidence,statements,fingerprint)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (project_id, source_key, version, state, encode(evidence), encode(statements), fingerprint),
-        )
+            reason = "project_codex_timeout" if str(error) == "codex_timeout" else "project_interpretation_unavailable"
+            state, outcome = "failed", "warn"
+        except (KeyError, TypeError, ValueError):
+            statements = []
+            state, outcome, reason = "failed", "warn", "project_invalid_evidence"
+        if retry_meeting:
+            if state == "indexed":
+                updated = db.execute(
+                    """UPDATE project_sources SET state='indexed',statements=?
+                       WHERE project_id=? AND source_key=? AND version=? AND state='failed'""",
+                    (encode(statements), project_id, source_key, version),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("archive changed during retry")
+                reason = "project_archive_recovered"
+        else:
+            db.execute(
+                """INSERT INTO project_sources(project_id,source_key,version,state,evidence,statements,fingerprint)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (project_id, source_key, version, state, encode(evidence), encode(statements), fingerprint),
+            )
         trace(db, meeting_id, "project_index", outcome, reason, model=self.model.model,
               cost=getattr(self.model, "cost", None))
         heading = f"**{detail_text(name)}｜{'Project archive' if english else '项目归档'}**"
         if state == "failed":
+            if meeting_id is not None:
+                return reason == "project_codex_timeout"
             if english:
                 return f"{heading}\n\nNote saved. I couldn't update project progress yet."
-            return None if meeting_id is not None else f"{heading}\n\n原文已保留，暂时无法整理到项目进展。"
+            return f"{heading}\n\n原文已保留，暂时无法整理到项目进展。"
         earlier = _decisions(prior)
         if fingerprint is not None:
             db.execute("DELETE FROM project_unavailable_files WHERE project_id=? AND source_key=?",
@@ -344,6 +382,8 @@ class ProjectTracker:
                 return heading + "\n\n**Previous decisions**\n" + _history(records, en=True)
             if section in ("progress", "progress_tasks"):
                 lines.extend(_progress(records, en=True))
+                if section == "progress":
+                    lines.extend(_latest_actions(records, en=True))
             if section in ("tasks", "progress_tasks"):
                 lines.append("**Open tasks**\n" + _tasks(records, en=True))
             if failed:
@@ -359,6 +399,8 @@ class ProjectTracker:
         lines = [heading]
         if find_progress:
             lines.extend(_progress(records))
+            if not find_tasks:
+                lines.extend(_latest_actions(records))
         if find_tasks:
             lines.append("**待办**\n" + _tasks(records))
         meeting_count = len({item["source_key"] for item in records if item["origin"]["kind"] == "meeting"})
@@ -539,6 +581,30 @@ def _progress(records, *, en=False):
                 heading = "Risk" if record["kind"] == "risk" else "Proposal"
             lines.append(f"**{heading}**　{detail_text(_display(record))}\n{_citation(record)}")
     return lines or ["No confirmed project decisions yet." if en else "目前没有已确认的项目决定。"]
+
+
+def _latest_actions(records, *, en=False):
+    """Surface task-only meetings without treating assignments as decisions."""
+    latest = next((r for r in reversed(records) if r["origin"]["kind"] == "meeting"), None)
+    if not latest:
+        return []
+    meeting = [r for r in records if r["source_key"] == latest["source_key"]]
+    if any(r["kind"] not in ("task", "task_update") for r in meeting):
+        return []
+    # Later updates from other materials supersede these actions.
+    current = {r["topic"]: r for r in records if r["kind"] in ("task", "task_update")}
+    actions = [r for r in meeting if current[r["topic"]] is r]
+    if not actions:
+        return []
+    title = "Actions from the latest meeting" if en else "最近会议的行动项"
+    lines = [f"**{title}**"]
+    for item in actions:
+        status = item["status"] or "待确认"
+        if en:
+            status = {"待执行": "Open", "进行中": "In progress", "受阻": "Blocked",
+                      "已完成": "Completed"}.get(status, "Unconfirmed")
+        lines.append(f"- {detail_text(item['text'])} · {status}\n{_citation(item)}")
+    return ["\n".join(lines)]
 
 
 def _tasks(records, *, en=False):
