@@ -90,6 +90,7 @@ def _is_control(text, content, choices, waiting):
     command = projects._project_command(text)
     if (command in _CONTROLS or _RESERVED.match(command) or content in _CONTROLS
             or _RESERVED.match(content) or projects._THREAD_MINUTES.fullmatch(content)
+            or projects._THREAD_CONTROL.fullmatch(content)
             or re.fullmatch(r"#?[0-9]{1,4}", projects._key(text))):
         return True
     if waiting and projects._matches(choices, text):
@@ -333,6 +334,11 @@ def _english_tips(workflow, *, overview=False):
         "group": "Use “Atlas: 绑定群聊” for an approved group.",
         "views": "Project shortcuts · " + ", ".join(workflow.team_views),
     }
+    if workflow.thread_sync and workflow.thread_sync.multi:
+        tips["thread"] = ("Send “Atlas: 绑定 root-link” or “绑定 root-link” and choose a project. "
+                          "Confirm in that thread with “@Aparecium 绑定 root-link”. "
+                          "Use “线程状态” to list threads, “Atlas: 线程纪要 2” for a summary, "
+                          "and “暂停线程同步 2”, “继续线程同步 2” or “解绑线程 2” to manage one thread.")
     if overview:
         # Keep literal command names in the full guide.
         tips.update({

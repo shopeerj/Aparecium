@@ -14,7 +14,6 @@ from .skills.project_progress import thread_minutes
 from .skills.meeting_notes import FixtureNotes, detail_text, pages, prepare_draft, private_text, redact
 from .skills.project_progress import SelectedMeeting, route as route_project
 from .skills.project_progress.groups import GUIDE_SECTION as GROUP_GUIDE
-from .skills.project_progress.threads import GUIDE_SECTION as THREAD_GUIDE
 from .storage import Store, encode, enqueue, now, trace
 from .team_credit import PROBLEMS as TEAM_PROBLEMS, TeamCredit, team_dispatch_id, team_invite
 from .webhooks import AUTO_RECORDING_CHECK_FAILED, EMPTY_TRANSCRIPT
@@ -98,9 +97,10 @@ class MeetingWorkflow:
             if self.team_views:
                 sections.append(team_skills.guide(self.team_views))
         if self.thread_sync:
-            title, body = THREAD_GUIDE
+            title, body = self.thread_sync.guide
             if self.thread_sync.reader:
-                body += "\n- **补同步**　发「补同步线程」可补读同步范围内可见的消息。"
+                body += ("\n- **补同步**　仅限原获准线程，发「补同步线程 序号」。" if self.thread_sync.multi else
+                         "\n- **补同步**　发「补同步线程」可补读同步范围内可见的消息。")
             sections.append((title, body))
         if self.group_sync:
             sections.append(GROUP_GUIDE)
@@ -111,7 +111,8 @@ class MeetingWorkflow:
             meeting_tip = "先登记本场代听授权，再发 Zoom 链接。我会在会后发回纪要。"
         self.guidance = PrivateGuidance(
             meeting=meeting_tip if can_meet else None, projects=projects, pdf=pdf, workspace=workspace,
-            queries=bool(project_research or project_tracker), thread=bool(thread_sync),
+            queries=bool(project_research or project_tracker),
+            thread="multi" if thread_sync and thread_sync.multi else bool(thread_sync),
             group=bool(group_sync), views=self.team_views,
         )
         self.guide = "\n\n".join([
@@ -233,8 +234,20 @@ class MeetingWorkflow:
         else:
             enqueue(db, note_job_key("generate", meeting, meeting["attempt"]), "generate", meeting_id)
 
-    def _reply(self, db, job, event, text, meeting_id=None, *, card_title=None):
+    def _thread_keys(self, db, project_id):
+        sync = self.thread_sync
+        if not sync:
+            return []
+        return [row[0] for row in db.execute(
+            """SELECT binding_key FROM project_thread_binding WHERE owner=? AND project_id=?
+               AND state IN ('active','paused') AND (? OR thread_id=?) ORDER BY binding_key""",
+            (self.binding.sender, project_id, sync.multi, sync.thread_id),
+        )]
+
+    def _reply(self, db, job, event, text, meeting_id=None, *, card_title=None, quote_scope=None):
         payload = {"chat": event["chat"], "text": text}
+        if quote_scope:
+            payload["quote_scope"] = quote_scope
         if card_title:
             payload["card_title"] = card_title
         enqueue(db, f"reply:{job['job_key']}", "send", meeting_id, payload)
@@ -380,6 +393,7 @@ class MeetingWorkflow:
             self._advance(db, meeting_id)
 
     def _project_job(self, db, job, payload):
+        quote_scope = None
         if payload["chat"] != self.binding.chat:
             trace(db, None, "project_research", "fail", "recipient_binding_changed")
             return "blocked"
@@ -413,17 +427,21 @@ class MeetingWorkflow:
                 if payload.get("plan") and (not self.project_tracker or not self.intent_model):
                     text = "This query has expired. /help · 请重新提问。"
                 elif self.project_tracker:
+                    keys = self._thread_keys(db, payload["project_id"])
+                    cited_threads = set()
                     text = self.project_tracker.answer(*scope, workspace=self.workspace_import is not None,
-                                                       thread_id=self.thread_sync.thread_id if self.thread_sync else None,
+                                                       thread_keys=keys, cited_threads=cited_threads,
                                                        group_id=self.group_sync.group_id if self.group_sync else None,
                                                        plan=payload.get("plan"))
+                    if cited_threads:
+                        quote_scope = {"project_id": payload["project_id"], "keys": sorted(cited_threads)}
                 else:
                     text = self.project_research.answer(*scope)
         except PermissionError:
             trace(db, None, "project_research", "fail", "project_scope_changed")
             return "blocked"
         if text:
-            self._reply(db, job, payload, text)
+            self._reply(db, job, payload, text, quote_scope=quote_scope)
 
     def _meeting_target(self, db, url):
         """Resolve the public alias before queuing a project choice or dispatching."""
@@ -867,13 +885,19 @@ class MeetingWorkflow:
             (payload["pending_event"], self.binding.sender, self.binding.chat),
         ).fetchone():
             return
-        scope = payload.get("thread_minutes_scope")
-        if scope and (not self.thread_sync or not thread_minutes.still_available(
-            db, self.binding.sender, scope["project_id"], self.thread_sync.thread_id,
-            scope["binding_key"], scope["versions"],
-        )):
-            trace(db, None, "thread_minutes", "warn", "thread_digest_delivery_scope_changed")
+        quote = payload.get("quote_scope")
+        if quote and not set(quote["keys"]).issubset(self._thread_keys(db, quote["project_id"])):
+            trace(db, None, "seatalk_thread", "warn", "thread_quote_scope_changed")
             return "blocked"
+        scope = payload.get("thread_minutes_scope")
+        if scope:
+            sync = self.thread_sync
+            root = scope.get("thread_id", sync.thread_id if sync else None)
+            if (not sync or not (sync.multi or root == sync.thread_id)
+                    or not thread_minutes.still_available(db, self.binding.sender, scope["project_id"], root,
+                                                          scope["binding_key"], scope["versions"])):
+                trace(db, None, "thread_minutes", "warn", "thread_digest_delivery_scope_changed")
+                return "blocked"
         if payload.get("note_page"):
             if meeting["closed"]:
                 return

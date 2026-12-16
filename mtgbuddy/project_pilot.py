@@ -10,6 +10,7 @@ from .project_replay import SAMPLE_MEETINGS, sample_events
 from .recall_runtime import RecallPoller, RecallServices
 from .seatalk import ACK, SeaTalkError, SeaTalkSmoke, attachment_path
 from .skills.project_progress import thread_minutes
+from .skills.project_progress.thread_registry import ThreadRegistry
 from .skills.project_progress.groups import GroupSync
 from .skills.project_progress.threads import EVENTS as THREAD_EVENTS, MENTION, REMOVED, ThreadSync
 from .skills.project_progress.tracker import ProjectTracker
@@ -53,7 +54,7 @@ class ProjectReplies:
 class ProjectPilot(SeaTalkSmoke):
     def __init__(self, inbox_path, state_dir, config, codex_executable, *, sample_meetings=False,
                  client=None, model=None, workspace_reader=None, pdf_uploads=None, thread_link=None, thread_read=False,
-                 thread_route=None, group_profile=None, recall=None, recall_approval=None, team_credit=None,
+                 thread_route=None, multi_thread=False, group_profile=None, recall=None, recall_approval=None, team_credit=None,
                  private_intent=False):
         if ((recall_approval is not None) + (team_credit is not None) != int(recall is not None)
                 or (recall and sample_meetings)):
@@ -86,6 +87,8 @@ class ProjectPilot(SeaTalkSmoke):
         self.thread_sync = ThreadSync(
             self.owner, thread_link, reader=self.client.thread_page if thread_read else None, callback_route=thread_route,
         ) if thread_link else None
+        if multi_thread:
+            self.thread_sync = ThreadRegistry(self.owner, self.thread_sync)
         self.group_sync = GroupSync(self.owner, group_profile, self.client.group_page) if group_profile is not None else None
         self.workspace = str(state_dir.resolve())
         services = (RecallServices(receipts, recall, self.client, self.owner, shop_agent_recording=True,
@@ -121,12 +124,16 @@ class ProjectPilot(SeaTalkSmoke):
         if kind not in THREAD_EVENTS or (not self.thread_sync and not (self.group_sync and kind == REMOVED)):
             return None
         message = event.get("message")
-        if kind != REMOVED and not self.thread_sync.matches_event(event):
+        if kind != REMOVED and not self.thread_sync.multi and not self.thread_sync.matches_event(event):
             if kind == MENTION and self.thread_sync.accepts_notice(message) and message["sender"].get("employee_code") == self.owner:
                 with self.workflow_store.connect(write=True) as db:
                     trace(db, None, "seatalk_thread", "warn", "owner_mention_outside_authorized_thread")
             return 200, ACK, False
         try:
+            if self.thread_sync and self.thread_sync.multi:
+                with self.workflow_store.connect() as db:
+                    if not self.thread_sync.relevant(db, kind, event):
+                        return 200, ACK, False
             with self.workflow_store.connect(write=True) as db:
                 accepted = self.thread_sync.receive(db, kind, timestamp, event) if self.thread_sync else False
                 if kind == REMOVED and self.group_sync:
@@ -229,7 +236,7 @@ class ProjectPilot(SeaTalkSmoke):
                 db.execute("UPDATE jobs SET state='blocked' WHERE id=?", (job["id"],))
             return True
         if job["kind"] == "project_thread_minutes":
-            self._finish_thread_minutes(job, payload["project_id"], started)
+            self._finish_thread_minutes(job, payload, started)
             return True
         text = self.thread_sync.refresh(self.workflow_store, payload)
         with self.workflow_store.connect(write=True) as db:
@@ -238,11 +245,16 @@ class ProjectPilot(SeaTalkSmoke):
             enqueue(db, f"reply:{job['job_key']}", "send", payload={"chat": self.owner, "text": text})
         return True
 
-    def _finish_thread_minutes(self, job, project_id, started):
-        scope = (self.owner, project_id, self.thread_sync.thread_id)
+    def _finish_thread_minutes(self, job, request, started):
+        project_id = request["project_id"]
+        root = request.get("thread_id", self.thread_sync.thread_id)
+        scope = (self.owner, project_id, root)
         tracker = self.workflow.project_tracker
         with self.workflow_store.connect() as db:
-            saved = thread_minutes.snapshot(db, *scope)
+            allowed = self.thread_sync.multi or root == self.thread_sync.thread_id
+            saved = thread_minutes.snapshot(db, *scope) if allowed else None
+            if saved and request.get("binding_key", saved[0]) != saved[0]:
+                saved = None
         used_model = bool(saved and saved[2])
         if not saved:
             messages = ["这个项目还没有已绑定的 SeaTalk 线程。"]
@@ -265,5 +277,7 @@ class ProjectPilot(SeaTalkSmoke):
             for index, text in enumerate(messages, 1):
                 payload = {"chat": self.owner, "text": text}
                 if used_model and outcome == "pass":
-                    payload["thread_minutes_scope"] = {"project_id": project_id, "binding_key": saved[0], "versions": versions}
+                    payload["thread_minutes_scope"] = {
+                        "project_id": project_id, "thread_id": root, "binding_key": saved[0], "versions": versions,
+                    }
                 enqueue(db, f"reply:{job['job_key']}:{index}", "send", payload=payload)
