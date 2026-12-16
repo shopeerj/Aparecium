@@ -16,7 +16,50 @@ def encode(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-SCHEMA = """
+_THREAD_TABLES = {
+    "project_thread_binding": """CREATE TABLE IF NOT EXISTS project_thread_binding (
+    slot INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    binding_key TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    group_id TEXT,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'active', 'paused')),
+    nonce TEXT,
+    since INTEGER NOT NULL,
+    expires INTEGER,
+    bound_at INTEGER,
+    binding_message TEXT,
+    callback_thread_id TEXT,
+    mention_only INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(owner, thread_id),
+    UNIQUE(owner, group_id, callback_thread_id)
+)""",
+    "project_thread_offer": """CREATE TABLE IF NOT EXISTS project_thread_offer (
+    owner TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    PRIMARY KEY(owner, thread_id)
+)""",
+}
+
+
+def _upgrade_threads(db):
+    # Keep the original source keys, timestamps and offers in one write transaction.
+    for table, ddl in _THREAD_TABLES.items():
+        columns = list(db.execute(f"PRAGMA table_info({table})"))
+        if [row["name"] for row in columns if row["pk"]] != ["owner"]:
+            continue
+        names = ",".join(row["name"] for row in columns)
+        db.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy")
+        db.execute(ddl)
+        db.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM {table}_legacy")
+        db.execute(f"DROP TABLE {table}_legacy")
+
+
+SCHEMA = ";\n".join(_THREAD_TABLES.values()) + ";\n" + """
 CREATE TABLE IF NOT EXISTS settings (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
@@ -101,25 +144,12 @@ CREATE TABLE IF NOT EXISTS project_unavailable_files (
     source_key TEXT NOT NULL,
     PRIMARY KEY(project_id, source_key)
 );
-CREATE TABLE IF NOT EXISTS project_thread_binding (
-    owner TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id),
-    binding_key TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    group_id TEXT,
-    state TEXT NOT NULL CHECK(state IN ('pending', 'active', 'paused')),
-    nonce TEXT,
-    since INTEGER NOT NULL,
-    expires INTEGER,
-    bound_at INTEGER,
-    binding_message TEXT
-);
-CREATE TABLE IF NOT EXISTS project_thread_offer (
-    owner TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS project_thread_proof (
+    owner TEXT NOT NULL,
     group_id TEXT NOT NULL,
+    callback_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
-    sent_at INTEGER NOT NULL
+    PRIMARY KEY(owner,group_id,callback_id,message_id)
 );
 CREATE TABLE IF NOT EXISTS project_group_binding (
     owner TEXT PRIMARY KEY,
@@ -209,6 +239,7 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
         with self.connect(write=True) as db:
+            _upgrade_threads(db)
             columns = {column["name"] for column in db.execute("PRAGMA table_info(meetings)")}
             if "ended_at" not in columns:
                 db.execute("ALTER TABLE meetings ADD COLUMN ended_at TEXT")

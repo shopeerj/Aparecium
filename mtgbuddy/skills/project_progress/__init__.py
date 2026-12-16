@@ -52,7 +52,9 @@ _HISTORY_QUERY = re.compile(
     r"(?:之前|此前|原来|最初)(?:的)?(?:安排|计划|决定|结论)(?:是什么|是怎样的|怎么定的))"
     r"[？?。]?$"
 )
-_THREAD_MINUTES = re.compile(r"^(?:线程纪要|(?:查看|生成|整理)线程纪要|总结(?:当前|这条)?线程)[？?。]?$")
+_THREAD_MINUTES = re.compile(r"^(?:线程纪要|(?:查看|生成|整理)线程纪要|总结(?:当前|这条)?线程)(?:\s+(\S+))?[？?。]?$")
+_THREAD_CONTROL = re.compile(r"(线程状态|暂停线程同步|继续线程同步|解绑线程|补同步线程)(?:\s+(\S+))?")
+_THREAD_BIND = re.compile(r"绑定(?:线程)?(?:\s*[：:+＋]?\s*(https?://\S+))?")
 _GROUP_BIND = re.compile(r"绑定群聊(?:\s+(.+))?")
 
 
@@ -187,13 +189,15 @@ def next_choice(db, event):
 
 def _scoped_input(text, projects):
     """Return an explicit project selector and the content it refers to."""
-    if _NOTE.match(text) or _DIRECT_QUERY.match(text):
+    if (_NOTE.match(text) or _DIRECT_QUERY.match(text) or _THREAD_BIND.fullmatch(text)
+            or _THREAD_CONTROL.fullmatch(text) or _THREAD_MINUTES.fullmatch(text)):
         return None, text
     explicit = re.fullmatch(r"(?:记到|记在|加到)\s*(.+?)[。；，：:]\s*(.+)", text, re.DOTALL)
     if explicit:
         return explicit[1], explicit[2]
     prefix = re.fullmatch(r"([^:：]+)[:：]\s*(.+)", text, re.DOTALL)
-    if prefix and _matches(projects, prefix[1]):
+    if prefix and (_matches(projects, prefix[1]) or _THREAD_BIND.fullmatch(prefix[2])
+                   or _THREAD_CONTROL.fullmatch(prefix[2]) or _THREAD_MINUTES.fullmatch(prefix[2])):
         return prefix[1], prefix[2]
     parts = text.split(None, 1)
     if len(parts) == 2:
@@ -260,6 +264,8 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
     if text == "取消这条":
         if not pending:
             return "当前没有待选项目的消息。"
+        if thread_sync and thread_sync.multi:
+            thread_sync.cancel(db, pending["content"])
         db.execute("DELETE FROM project_pending WHERE id=?", (pending["id"],))
         trace(db, None, "project_selection", "pass", "pending_cancelled")
         return "已取消最早一条待选项目的消息。"
@@ -337,13 +343,28 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
     thread_project = event.get("thread_project")
     if thread_sync and thread_project and thread_sync.is_binding(text):
         scope, content = thread_project, text
+    if not thread_sync and (_THREAD_BIND.fullmatch(content) or _THREAD_CONTROL.fullmatch(content)):
+        return "当前私聊尚未启用线程同步。"
     if thread_sync and (error := thread_sync.binding_error(content)):
         return error
+    if thread_sync and (bind := _THREAD_BIND.fullmatch(content)):
+        thread_project = scope
+        if link := bind[1]:
+            if not scope and thread_sync.multi and (status := thread_sync.existing_status(db, link)):
+                return status
+            content = f"绑定 {link}"
+        if not scope and pending and db.execute(
+            "SELECT 1 FROM project_pending WHERE owner=? AND chat=? AND content=?", (owner, chat, content),
+        ).fetchone():
+            return choices(message="已收到这条绑定请求。请先为当前消息选择项目。")
+    if scope and _THREAD_CONTROL.fullmatch(content) and len(_matches(projects, scope)) != 1:
+        return "请核对项目全名。发送「线程状态」可查看已绑定的项目和线程。"
     if not group_sync and _GROUP_BIND.fullmatch(content):
         return "当前私聊尚未启用群聊绑定。"
     # Preserve literal notes, file uploads and the current numbered selection across side questions.
     if (guidance and not selection and not event.get("pdf") and not event.get("thread_project")
             and content not in zoom_urls and not _NOTE.match(content) and not _DIRECT_QUERY.match(content)
+            and not _THREAD_CONTROL.fullmatch(content) and not _THREAD_BIND.fullmatch(content)
             and not _HISTORY_QUERY.fullmatch(content) and not _THREAD_MINUTES.fullmatch(content)):
         advice = guidance.reply(content, scoped=scope is not None)
         if advice:
@@ -425,7 +446,13 @@ def _use(db, project, content, event_id, zoom_urls, *, pending_id=None, received
             "project_id": project["id"], "chat": tracking_chat, "question": content, "plan": plan,
         })
         return None
+    if _THREAD_BIND.fullmatch(content) and not thread_sync:
+        return "当前私聊尚未启用线程同步。"
     if thread_sync and owner == thread_sync.owner:
+        minutes = _THREAD_MINUTES.fullmatch(content)
+        if not thread_sync.multi and ((_THREAD_CONTROL.fullmatch(content) and not thread_sync.manages(content))
+                                      or (minutes and minutes[1])):
+            return "当前仅开放指定线程，请省略序号或链接。"
         response = thread_sync.command(db, content, event_id, project=project)
         if response is not None:
             return response

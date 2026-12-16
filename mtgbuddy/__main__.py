@@ -80,7 +80,9 @@ def run(resources):
                        help="Read only this Google file or Sheets tab. Repeat to allow each test file")
     pilot.add_argument("--pdf-uploads", nargs="*", metavar="NAME",
                        help="Accept PDF attachments in approved private chats, optionally limited by exact filenames")
-    pilot.add_argument("--thread-sync", metavar="ROOT_LINK", help="Allow only this SeaTalk thread root link")
+    pilot.add_argument("--multi-thread", action="store_true",
+                       help="Enable per-user project thread bindings and preserve the optional legacy route")
+    pilot.add_argument("--thread-sync", metavar="ROOT_LINK", help="Configure the original user's approved thread (exclusive unless --multi-thread)")
     pilot.add_argument("--thread-route", type=Path, metavar="VERIFIED_ROUTE",
                        help="Use the verified callback group and thread IDs for the allowed root link")
     pilot.add_argument("--group-profile", type=Path, metavar="APPROVED_GROUP",
@@ -295,7 +297,8 @@ def run(resources):
             workflow = TeamPilot(args.seatalk_state_dir / "workflow.sqlite3", args.state_dir, config,
                                  executable, private_users=private_users, sample_meetings=args.sample_meetings,
                                  workspace_reader=google, pdf_uploads=args.pdf_uploads, thread_link=args.thread_sync,
-                                 thread_read=args.thread_read, thread_route=route, group_profile=group_profile,
+                                 thread_read=args.thread_read, thread_route=route,
+                                 multi_thread=args.multi_thread, group_profile=group_profile,
                                  recall=recall, recall_approval=approval, team_credit=credit,
                                  private_intent=args.private_intent)
         except (OSError, ValueError, sqlite3.Error, SeaTalkError) as error:
