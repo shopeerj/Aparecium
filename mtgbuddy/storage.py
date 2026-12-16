@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS private_invites (
     url TEXT NOT NULL,
     policy TEXT NOT NULL,
     offered_at REAL,
-    offer_key TEXT
+    offer_key TEXT,
+    notice TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS recent_join_prompts (
     owner TEXT NOT NULL, chat TEXT NOT NULL, phrase TEXT NOT NULL, expires REAL NOT NULL,
@@ -218,6 +219,8 @@ class Store:
                 db.execute("ALTER TABLE meetings ADD COLUMN project_id TEXT REFERENCES projects(id)")
             if "note_revision" not in columns:
                 db.execute("ALTER TABLE meetings ADD COLUMN note_revision INTEGER NOT NULL DEFAULT 1")
+            if not any(row["name"] == "notice" for row in db.execute("PRAGMA table_info(private_invites)")):
+                db.execute("ALTER TABLE private_invites ADD COLUMN notice TEXT NOT NULL DEFAULT ''")
             pending_columns = {column["name"] for column in db.execute("PRAGMA table_info(project_pending)")}
             if "received_at" not in pending_columns:
                 db.execute("ALTER TABLE project_pending ADD COLUMN received_at TEXT")

@@ -5,6 +5,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ... import invitations
@@ -129,7 +130,7 @@ def _matches(projects, target):
     return exact or [project for project in projects if target in project["name_key"]]
 
 
-def _choices(db, owner, chat, projects, pending=None, *, message="", english=False):
+def _choices(db, owner, chat, projects, pending=None, *, message="", english=False, proposed=None):
     shown = projects[:20]
     if pending:
         db.execute(
@@ -144,10 +145,16 @@ def _choices(db, owner, chat, projects, pending=None, *, message="", english=Fal
     heading = "**这条消息归哪个项目？**" if pending else "**你的项目**"
     lines = [heading]
     invite = pending and db.execute(
-        "UPDATE private_invites SET offered_at=?,offer_key='preparing' WHERE event_id=?",
-        (time.time(), pending["event_id"]),
-    ).rowcount
+        "SELECT * FROM private_invites WHERE event_id=? AND url=?", (pending["event_id"], pending["content"]),
+    ).fetchone()
     if invite:
+        db.execute("UPDATE private_invites SET offered_at=?,offer_key='preparing' WHERE event_id=?",
+                   (time.time(), pending["event_id"]))
+        target = urlsplit(invite["url"]).path.split("/")[-1]
+        lines[0] = "**这场会议归哪个项目？**"
+        lines.append(f"Zoom 会议号　{target}")
+        if invite["notice"]:
+            lines.append(invite["notice"])
         lines.append("选定项目后会发起代听并使用可用额度。请在 2 分钟内选择。")
     if message:
         lines.append(message)
@@ -160,10 +167,17 @@ def _choices(db, owner, chat, projects, pending=None, *, message="", english=Fal
             lines.append(hint + (
                 f"列表展示前 {len(shown)} 个项目，其余项目可用名字选择。" if len(projects) > len(shown) else ""
             ))
-    lines.append("请发送「新建项目 项目名」。" if not shown else "也可以发送「新建项目 项目名」。")
+    if proposed:
+        name = detail_text(proposed)
+        lines.append(f"没有找到「{name}」。如需创建并代听，请回复「新建项目 {name}」。")
+    elif invite and not shown:
+        lines.append("还没有项目。请发送「新建项目 项目名」创建并代听。")
+    else:
+        lines.append("请发送「新建项目 项目名」。" if not shown else "也可以发送「新建项目 项目名」。")
     if pending:
         lines.append("发「取消这条」可跳过当前消息。")
-    lines.append(_INTAKE_HINT)
+    if not invite or (shown and not proposed):
+        lines.append(_INTAKE_HINT)
     return "\n\n".join(lines)
 
 
@@ -207,21 +221,85 @@ def _scoped_input(text, projects):
     return None, text
 
 
+def current_pending(db, event):
+    return db.execute(
+        "SELECT * FROM project_pending WHERE owner=? AND chat=? ORDER BY id LIMIT 1",
+        (event["sender"], event["chat"]),
+    ).fetchone()
+
+
+def unmatched_choice(db, event, pending, projects, text):
+    """Stay in a delivered invitation's project picker. Never create a project from a guess."""
+    if (not pending or not invitations.link(pending["content"]) or _matches(projects, text)
+            or not invitations.safe_name(text) or _is_query(text) or text.isdecimal()
+            or not re.fullmatch(r"[\w][\w .()（）-]{0,39}", text)):
+        return None
+    if not db.execute("SELECT 1 FROM private_invites WHERE event_id=?", (pending["event_id"],)).fetchone():
+        return "旧邀请缺少确认记录。请重发本场 Zoom 邀请，再选择或新建项目。"
+    return _choices(db, event["sender"], event["chat"], projects, pending, proposed=text)
+
+
+def _offer_meeting(db, event, request, projects, pending, check_meeting, policy, received_at):
+    """Only normalized requests enter the queue. Every choice still needs a delivered offer."""
+    owner, chat = event["sender"], event["chat"]
+    try:
+        target, notice = request.target(shared=policy == "shared")
+    except ValueError as error:
+        trace(db, None, "zoom_intake", "warn", "target_unverified", cost=0)
+        return str(error)
+    target, problem = check_meeting(db, target)
+    if problem:
+        if target:
+            db.execute("DELETE FROM project_pending WHERE owner=? AND chat=? AND content=?", (owner, chat, target))
+        return problem
+    if notice:
+        trace(db, None, "zoom_intake", "pass", "target_review_required", cost=0)
+    # An exact resend is fresh evidence, even for a pre-upgrade row without a choice ticket.
+    rows = db.execute(
+        "SELECT * FROM project_pending WHERE owner=? AND chat=? ORDER BY id", (owner, chat),
+    ).fetchall()
+    previous = next((row for row in rows if invitations.link(row["content"])), None)
+    if previous and previous["content"] != target:
+        trace(db, None, "zoom_intake", "warn", "different_pending_meeting", cost=0)
+        if previous["id"] != pending["id"]:
+            return "已有另一场邀请排在待处理消息中。没有发起新的代听。请先处理当前消息，再发新邀请。"
+        return ("上一场邀请还在等待选项目，尚未派会。要改听新会议，请先发「取消这条」，再发新邀请。"
+                "要保留上一场，请重发它的链接。")
+
+    message = ""
+    if previous:
+        event_id = previous["event_id"]
+        message = "这场会议已在等待选择项目。\n"
+    else:
+        event_id = event["id"]
+        db.execute("INSERT INTO project_pending(event_id,owner,chat,content,received_at) VALUES(?,?,?,?,?)",
+                   (event_id, owner, chat, target, received_at))
+    db.execute("INSERT OR REPLACE INTO private_invites(event_id,url,policy,notice) VALUES(?,?,?,?)",
+               (event_id, target, policy, notice))
+    trace(db, None, "zoom_intake", "pass", "offer_refreshed" if previous else "awaiting_project", cost=0)
+    if pending and pending["event_id"] != event_id:
+        message += f"请先为以下消息选择项目。\n{_pending_label(db, pending)}"
+    if not pending:
+        pending = db.execute("SELECT * FROM project_pending WHERE event_id=?", (event_id,)).fetchone()
+    return _choices(db, owner, chat, projects, pending, message=message.strip())
+
+
 def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, tracking_enabled=False, workspace_import=None,
-          thread_sync=None, group_sync=None, guidance=None, ticket=None, dispatch_policy="registered"):
+          thread_sync=None, group_sync=None, guidance=None, ticket=None, dispatch_policy="registered", invitation=None):
     text = _project_command(text)
     owner, chat = event["sender"], event["chat"]
     projects = db.execute(
         "SELECT id, name, name_key FROM projects WHERE owner=? ORDER BY name_key", (owner,),
     ).fetchall()
     by_id = {project["id"]: project for project in projects}
-    pending = db.execute(
-        "SELECT * FROM project_pending WHERE owner=? AND chat=? ORDER BY id LIMIT 1", (owner, chat),
-    ).fetchone()
+    pending = current_pending(db, event)
     context = db.execute(
         "SELECT * FROM project_chat_context WHERE owner=? AND chat=?", (owner, chat),
     ).fetchone()
     received_at = event.get("occurred_at") or now()
+
+    if invitation is not None:
+        return _offer_meeting(db, event, invitation, projects, pending, check_meeting, dispatch_policy, received_at)
 
     def choices(candidates=projects, *, message=""):
         return _choices(db, owner, chat, candidates, pending, message=message)
@@ -367,29 +445,17 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
         return use(by_id[context["active_project"]], content, event["id"])
 
     invitation = _meeting_request(content, zoom_urls)
+    if invitation is not None and invitations.ZOOM.search(content):
+        return "没有发起代听。请单独发送 Zoom 链接，或写完整项目名和链接。"
     if invitation is not None:
-        if invitations.ZOOM.search(content) and invitations.direct(event["text"].strip(), projects) != (None, content):
-            return "没有发起代听。请单独发送 Zoom 链接，或写完整项目名和链接。"
         invitation, problem = check_meeting(db, invitation)
         if problem:
-            if invitation:
-                db.execute("DELETE FROM project_pending WHERE owner=? AND chat=? AND content=?",
-                           (owner, chat, invitation))
             return problem
-        if db.execute("SELECT 1 FROM project_pending WHERE owner=? AND chat=? AND content=?",
-                      (owner, chat, invitation)).fetchone():
-            trace(db, None, "project_selection", "pass", "duplicate_pending_invitation")
-            return choices(message=f"这场会议已在等待选择项目。\n当前待处理的是 {_pending_label(db, pending)}。")
-        if db.execute("""SELECT 1 FROM private_invites i JOIN project_pending p ON p.event_id=i.event_id
-                         WHERE p.owner=? AND p.chat=?""", (owner, chat)).fetchone():
-            return "已有另一场邀请待选项目。没有发起新的代听。请先处理原邀请，或发「取消这条」再单独发送新链接。"
         content = invitation
     db.execute(
         "INSERT INTO project_pending(event_id,owner,chat,content,received_at) VALUES (?, ?, ?, ?, ?)",
         (event["id"], owner, chat, content, received_at),
     )
-    if invitation is not None and invitations.link(invitation):
-        db.execute("INSERT INTO private_invites VALUES(?,?,?,NULL,NULL)", (event["id"], invitation, dispatch_policy))
     trace(db, None, "project_selection", "warn", "awaiting_project")
     if pending:
         return choices(message=f"新消息已暂存。请先为以下消息选择项目。\n{_pending_label(db, pending)}")

@@ -142,13 +142,19 @@ def intercept(workflow, db, job, event):
                       else _instructions(workflow, topic, locale))
             workflow._reply(db, job, event, answer)
             return True
-        waiting = db.execute("SELECT 1 FROM project_pending WHERE owner=? AND chat=?",
-                             (event["sender"], event["chat"])).fetchone()
+        waiting = projects.current_pending(db, event)
         if (_is_control(text, content, choices, waiting) or content in workflow.binding.zoom_urls
                 or re.match(r"^(?:查看历史原文|查看原文|查原文)(?:\s|$)", content)):
             return False
         if _URL.fullmatch(content) and not invitations.ZOOM.search(content):
             return False
+        # A response to the project picker has precedence over a generic conversation.
+        # A name suggestion is reversible. Only the next explicit choice can accept it.
+        if (waiting and not project and not _SECRET.search(text) and not workflow.guidance.reply(text)
+                and (reply := projects.unmatched_choice(db, event, waiting, choices, text))):
+            trace(db, None, "project_selection", "pass", "unmatched_invitation_reply", cost=0)
+            workflow._reply(db, job, event, reply)
+            return True
     enqueue(db, "intent:" + event["id"], "private_intent", payload={
         "source": job["id"], "deadline": time.time() + (ZOOM_BUDGET if has_zoom else TEXT_BUDGET),
     })
@@ -162,7 +168,7 @@ def _snapshot(workflow, db, event):
     keys = event["sender"], event["chat"]
     context = db.execute("SELECT active_project,pending_id,choices FROM project_chat_context WHERE owner=? AND chat=?",
                          keys).fetchone()
-    safe = _URL.sub("[link]", text)
+    safe = invitations.mask_numbers(_URL.sub("[link]", text))
     for item in sorted(choices, key=lambda p: -len(p["name"])):
         safe = re.sub(r"(?<![a-zA-Z0-9])" + re.escape(item["name"]) + r"(?![a-zA-Z0-9])",
                       "[project]", safe, flags=re.I)
@@ -238,7 +244,9 @@ def process(workflow):
               model=getattr(model, "model", None), cost=getattr(model, "cost", None))
         if not result:
             en = _fallback_language(data["text"], language(db, event)) == "en"
-            if reason in ("timed_out", "model_unavailable"):
+            if data["has_zoom_link"]:
+                answer = invitations.review_hint(event["text"])
+            elif reason in ("timed_out", "model_unavailable"):
                 answer = _summary(workflow, "unavailable", "en" if en else "zh")
             else:
                 answer = ("I couldn't process that request. Nothing was changed. Try again or type /help."
@@ -322,7 +330,7 @@ def _choose(db, event, plan, en):
 
 def _english_tips(workflow, *, overview=False):
     tips = {
-        "meeting": ("Send a Zoom link and choose a project. I'll take notes once the host admits me and permits recording."
+        "meeting": ("Send a Zoom link or “Meeting ID: digits” and choose a project. The host must admit me and allow recording."
                     if workflow.binding.team_credit else
                     "Send an approved Zoom link and choose a project. The host must allow recording."),
         "project": "Create a project with “新建项目 Atlas”. Save a note with “Atlas: Note: your update”.",

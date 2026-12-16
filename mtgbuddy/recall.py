@@ -3,7 +3,9 @@ import json
 import math
 import os
 import re
+import ssl
 import stat
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.client import HTTPSConnection, HTTPException
@@ -97,24 +99,43 @@ def is_personal_room(value: str) -> bool:
         return False
 
 
+class RoomUnavailable(ValueError):
+    """An alias could not be read. Invalid or contradictory destinations never use this path."""
+
+
+def _room_location(source):
+    deadline = time.monotonic() + 4
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        connection = HTTPSConnection(source.hostname, timeout=min(2.5, remaining))
+        try:
+            # No credentials or cookies. Retry only the read, never a dispatch.
+            connection.request("GET", source.path.rstrip("/"), headers={"Accept": "text/html"})
+            response = connection.getresponse()
+            location = response.getheader("Location")
+            if response.status == 429 or response.status >= 500:
+                if not attempt and response.status in (502, 503, 504):
+                    continue
+                raise RoomUnavailable("Zoom 暂时无法响应，请稍后重试，或发「会议号：数字」。有密码请发含密码的完整参会链接。")
+            if response.status not in (301, 302, 303, 307, 308) or not location:
+                raise ValueError("Zoom 未返回会议号。请改发会议邀请中的完整参会链接，或发「会议号：数字」。")
+            return location
+        except ssl.SSLError:
+            raise ValueError("无法验证 Zoom 安全连接。请改发会议邀请中的完整参会链接。") from None
+        except (OSError, HTTPException):
+            continue
+        finally:
+            connection.close()
+    raise RoomUnavailable("暂时无法核对 Zoom 个人会议室。请稍后重试，或发「会议号：数字」。有密码请发含密码的完整参会链接。")
+
+
 def resolve_zoom_invitation(value: str) -> str:
     source = urlsplit(zoom_invitation(value))
     if not PERSONAL_ROOM.fullmatch(source.path):
         return value
-    connection = HTTPSConnection(source.hostname, timeout=4)
-    try:
-        # Request only the public alias. Neither passcodes nor cookies go to this endpoint.
-        connection.request("GET", source.path.rstrip("/"), headers={"Accept": "text/html"})
-        response = connection.getresponse()
-        location = response.getheader("Location")
-        if response.status == 429 or response.status >= 500:
-            raise ValueError("Zoom 暂时无法响应，请稍后重试或直接发完整参会链接。")
-        if response.status not in (301, 302, 303, 307, 308) or not location:
-            raise ValueError("Zoom 未返回会议号。请改发会议邀请中的完整参会链接。")
-    except (OSError, HTTPException):
-        raise ValueError("暂时无法核对 Zoom 个人会议室。请稍后重试，或直接发完整参会链接。") from None
-    finally:
-        connection.close()
+    location = _room_location(source)
     # Do not navigate to the destination. Accept only a direct Zoom join URL.
     try:
         target = urlsplit(zoom_url(urljoin(value, location)))

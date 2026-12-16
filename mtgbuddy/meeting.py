@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from . import invitations, private_intent, team_skills
 from .private_guidance import Advice, PrivateGuidance
-from .recall import RecallApproval, is_personal_room, resolve_zoom_invitation, zoom_invitation
+from .recall import RecallApproval, RoomUnavailable, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
 from .skills.project_progress import thread_minutes
 from .skills.meeting_notes import FixtureNotes, detail_text, pages, prepare_draft, private_text, redact
@@ -306,7 +306,13 @@ class MeetingWorkflow:
         )
         if not match or ((match[3] or match[4]) and match[1] != "纪要"):
             if project_progress in self.skills and not command.startswith("/"):
-                if private_intent.intercept(self, db, job, event):
+                try:
+                    invitation = None if upload or event.get("thread_project") else invitations.parse(text)
+                except ValueError as error:
+                    trace(db, None, "zoom_intake", "warn", "invalid_fields", cost=0)
+                    self._reply(db, job, event, str(error))
+                    return
+                if not invitation and private_intent.intercept(self, db, job, event):
                     return
                 result = route_project(db, event, command, self.binding.zoom_urls,
                                        check_meeting=self._meeting_target,
@@ -314,7 +320,7 @@ class MeetingWorkflow:
                                        tracking_enabled=self.project_tracker is not None,
                                        workspace_import=self.workspace_import, thread_sync=self.thread_sync,
                                        group_sync=self.group_sync, guidance=self.guidance, ticket=ticket,
-                                       dispatch_policy=invitations.policy(self.binding))
+                                       dispatch_policy=invitations.policy(self.binding), invitation=invitation)
                 if isinstance(result, Advice):
                     self._advise(db, job, event, result)
                     return
@@ -430,6 +436,9 @@ class MeetingWorkflow:
         if self.binding.team_credit and url:
             try:
                 url = team_invite(url)
+            except RoomUnavailable as error:
+                trace(db, None, "zoom_personal_room", "warn", "lookup_unavailable", cost=0)
+                return url, str(error)
             except ValueError as error:
                 trace(db, None, "dispatch_approval", "fail", "invalid_team_invitation")
                 return url, str(error)
