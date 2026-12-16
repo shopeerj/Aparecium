@@ -816,6 +816,36 @@ class LiveTrialTests(unittest.TestCase):
         return pilot
 
     @patch("mtgbuddy.recall.HTTPSConnection")
+    def test_signed_member_review_survives_room_and_intent_outages(self, connection):
+        employee = "employee-two"
+        credit = TeamCredit(self.root / "team", initial_cents=471)
+        self.service = self.new_team((employee,), credit=credit)
+        member = self.service.pilots[employee]
+        member.workflow.intent_model = member.workflow.project_tracker.model
+        connection.return_value.request.side_effect = TimeoutError()
+        self.expected_zoom_url = "https://zoom.us/j/12345678901"
+        self.status = "waiting_room"
+        number = "会议号：123 4567 8901"
+        invite = f"代听会议：\nZoom 链接：{ROOM}\n{number}"
+        with patch.object(member.workflow.intent_model, "classify_private", side_effect=TimeoutError) as classify:
+            for i, (text, expected) in enumerate(((ROOM, "会议号"), (number, "归哪个项目"),
+                                                  (invite, "仅按"), ("Demo Launch项目", "新建项目 Demo Launch项目"))):
+                self.send(f"intake-{i}", text, owner=employee)
+                self.drain()
+                self.assertIn(expected, self.messages[-1])
+                self.assertFalse(self.calls)
+            self.send("wrong-owner", "1")
+            self.drain()
+            self.assertFalse(self.calls)
+            for _ in range(2):
+                self.send("confirm-create", "新建项目 Demo Launch项目", owner=employee)
+                self.drain()
+            self.assertEqual([p for _, method, p in self.calls if method == "POST"], ["/api/v1/bot/"])
+            self.assertEqual(self.recipients[-1], employee)
+            self.assertEqual(credit.quote(self.expected_zoom_url)[1], "room_in_use")
+            classify.assert_not_called()
+
+    @patch("mtgbuddy.recall.HTTPSConnection")
     def test_shared_credit_private_invite_selection_restart_and_archive(self, connection):
         response = connection.return_value.getresponse.return_value
         response.status = 302

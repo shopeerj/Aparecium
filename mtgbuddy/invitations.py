@@ -1,9 +1,10 @@
 """Private invitation authority comes from a complete message or one fresh, scoped reply."""
 import re
 import time
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .recall import EMBEDDED_PASSWORD, zoom_invitation
+from .recall import EMBEDDED_PASSWORD, RoomUnavailable, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills.meeting_notes import detail_text
 from .storage import trace
 
@@ -27,6 +28,115 @@ def link(text):
     if "?" in url and not EMBEDDED_PASSWORD.fullmatch(urlsplit(url).query):
         return None
     return url
+
+
+# Only the original DM can supply these fields. A classifier can never create a target.
+_REQUEST = re.compile(
+    r"^(?:(?:请|麻烦)?(?:你)?(?:帮我|帮忙|替我|代我)?(?:去)?(?:代听|参会|代参会|参加|旁听|加入)"
+    r"(?:一下|这场|这个)?(?:\s*zoom)?(?:会议|会)?|(?:please\s+)?join(?:\s+(?:this|the))?(?:\s+meeting)?)"
+    r"(?=[\s:：]|https://|$)[ \t:：]*", re.I,
+)
+_NUMBER_LABEL = re.compile(r"(?:zoom[ \t]*)?(?:会议(?:号码?|ID)|meeting[ \t]*id)[：:\s]+", re.I)
+_NUMBER_VALUE = re.compile(r"[0-9](?:[ \t-]*[0-9])*")
+_LINK_LABEL = re.compile(r"(?:zoom[ \t]*)?(?:参会链接|会议链接|链接|link)[：:\s]+", re.I)
+_LINK_VALUE = re.compile(r"https://[^\s，,。；;]+", re.I)
+_SEP = re.compile(r"[\s，,。；;]+")
+_DESCRIPTION = re.compile(r"[\w \t()（）·-]{1,80}")
+_UNSAFE_DETAIL = re.compile(
+    r"密码|会议号|不|勿|取消|无需|保存|记录|转发|引用|测试用例|passcode|password|pwd|token|secret"
+    r"|[0-9]{9}|\b(?:save|forward|quote|ignore)\b", re.I,
+)
+
+
+@dataclass(frozen=True)
+class Invitation:
+    """A request to review a target, never authority to join."""
+    url: str
+    number: str = ""
+    described: bool = False
+
+    def target(self, *, shared):
+        """Resolve redundant evidence once. Never copy an alias password to a guessed room."""
+        target = self.url
+        notice = ""
+        if self.number:
+            if is_personal_room(target):
+                if not shared:
+                    raise ValueError("请单独发送本场获准的 Zoom 参会链接。")
+                try:
+                    target = resolve_zoom_invitation(target)
+                except RoomUnavailable:
+                    if urlsplit(target).query:
+                        raise
+                    target = numeric_url(self.number)
+                    notice = "个人会议室暂时无法核对。本次仅按你提供的会议号申请入会，请核对后再选项目。"
+            if urlsplit(target).path != "/j/" + self.number:
+                raise ValueError("链接与会议号不一致，未发起代听。请核对后只发正确的完整参会链接。")
+        if self.described:
+            notice += "只代听本次会议，不会自动参加后续场次。"
+        return target, notice
+
+
+def numeric_url(number):
+    if not re.fullmatch(r"[0-9]{9,11}", number):
+        raise ValueError("请核对 Zoom 会议号，应为 9 至 11 位数字。也可以发送完整参会链接。")
+    return f"https://zoom.us/j/{number}"
+
+
+def mask_numbers(text):
+    return re.sub(_NUMBER_LABEL.pattern + _NUMBER_VALUE.pattern, "[meeting ID]", text, flags=re.I)
+
+
+def parse(text):
+    """Consume the whole unscoped DM as typed fields. No URL extraction from arbitrary prose."""
+    if url := link(text):
+        return Invitation(url)
+    request = _REQUEST.match(text)
+    body = text[request.end():].strip() if request else text
+    if not (ZOOM.search(body) or _NUMBER_LABEL.match(body)):
+        return None
+    url = number = ""
+    described = labelled = False
+    while body:
+        if label := _NUMBER_LABEL.match(body):
+            if number:
+                raise ValueError("检测到多个会议号。请核对后只发一场会议的完整参会链接。")
+            value = _NUMBER_VALUE.match(body, label.end())
+            number = re.sub(r"[ \t-]", "", value[0]) if value else ""
+            numeric_url(number)
+        else:
+            label = _LINK_LABEL.match(body)
+            value = _LINK_VALUE.match(body, label.end() if label else 0)
+            if not value:
+                # A description can only trail an explicit request and an actual link.
+                if (request and url and _DESCRIPTION.fullmatch(body)
+                        and not NEGATIVE.search(body) and not _UNSAFE_DETAIL.search(body)):
+                    described = True
+                    break
+                return None
+            if url or not link(value[0]):
+                raise ValueError("请只发一条有效的 Zoom 参会链接。有密码时请保留邀请中的 pwd 参数。")
+            url = value[0]
+        labelled |= bool(label)
+        if value.end() == len(body):
+            break
+        separator = _SEP.match(body, value.end())
+        if not separator:
+            return None
+        body = body[separator.end():]
+    if not request and not labelled:
+        return None
+    return Invitation(url or numeric_url(number), number, described)
+
+
+def review_hint(text):
+    """Keep model failures on the invitation path without extracting or echoing secrets."""
+    if not ZOOM.search(text):
+        return None
+    if re.search(r"[\u3400-\u9fff]", text):
+        return "已识别 Zoom 链接，但没有确认代听意图，未执行任何操作。请单独发一条参会链接后选择项目。仅需保存可发「备注：链接」。发送 /help 查看指南。"
+    return ("I found a Zoom link. Nothing was changed. Send one link by itself and choose a project to join. "
+            "Use “Note:” to save it instead. Type /help for the guide.")
 
 
 def safe_name(name):
@@ -82,7 +192,7 @@ def prompt(db, binding, event, project, text, english):
     # Require exactly one locally verified resource and an explicit project.
     urls = re.findall(r"https?://\S+", text, re.I)
     url = link(urls[0]) if len(urls) == 1 else None
-    if (not project or not url or NEGATIVE.search(event["text"].replace(url, ""))
+    if (not project or not url or _NUMBER_LABEL.search(text) or NEGATIVE.search(event["text"].replace(url, ""))
             or "\n" in event["text"] or "\r" in event["text"]):
         return None
     label = detail_text(project["name"])

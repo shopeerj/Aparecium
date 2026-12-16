@@ -7,7 +7,7 @@ def guide_section(*, projects, resident, shared=False):
     invite = ("发「项目名：Zoom 参会链接」，或直接发链接后选项目。"
               if projects else "发已获准的 Zoom 参会链接。")
     if shared:
-        invite = ("直接发 Zoom 链接后选项目，或发「项目名：Zoom 链接」。支持个人会议室。"
+        invite = ("发 Zoom 链接或「会议号：数字」后选项目，也可发「项目名：Zoom 链接」。支持个人会议室。"
                   "有密码时请发含密码的完整邀请。代听使用团队共享额度。")
     elif resident:
         invite = "每场需先登记代听授权。支持 Zoom 参会链接和个人会议室链接。有密码时，请用含密码的完整邀请登记。" + invite
