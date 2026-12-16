@@ -297,7 +297,8 @@ class ProjectTracker:
         }
         return "\n\n".join(f"**{SECTION_TITLES[key]}**\n{render[key]()}" for key in sections)
 
-    def answer(self, db, project_id, question, owner, *, workspace=False, thread_id=None, group_id=None, plan=None):
+    def answer(self, db, project_id, question, owner, *, workspace=False, thread_keys=(),
+               cited_threads=None, group_id=None, plan=None):
         project = self._project(db, project_id, owner)
         section = plan["section"] if plan else None
         en = bool(plan and plan["locale"] == "en")
@@ -315,18 +316,15 @@ class ProjectTracker:
             total, tried, failures = workspace_counts(db, project_id)
             workspace_scope = f"可用文件 {files} 份，待处理 {total - tried} 份，最近一次读取或整理失败 {failures} 份。"
         if (section in ("quote", "historical_quote") if plan else "原话" in question or "原文" in question):
-            thread = db.execute(
-                """SELECT binding_key FROM project_thread_binding WHERE owner=? AND project_id=? AND thread_id=?
-                   AND state IN ('active', 'paused')""", (owner, project_id, thread_id),
-            ).fetchone() if thread_id else None
             group = db.execute(
                 """SELECT binding_key FROM project_group_binding WHERE owner=? AND project_id=? AND group_id=?
                    AND state IN ('active','paused')""", (owner, project_id, group_id),
             ).fetchone() if group_id else None
-            history = (workspace or bool(thread) or bool(group)) and (
+            history = (workspace or bool(thread_keys) or bool(group)) and (
                 section == "historical_quote" if plan else "历史原文" in question)
-            prefixes = tuple(f"seatalk-{kind}:{binding['binding_key']}:" for kind, binding
-                             in (("thread", thread), ("group", group)) if binding is not None)
+            prefixes = tuple(f"seatalk-thread:{key}:" for key in thread_keys)
+            if group:
+                prefixes += (f"seatalk-group:{group['binding_key']}:",)
             entries = _material_quotes(db, project_id, history=history, workspace=workspace, chat_prefixes=prefixes)
             matches = entries if history else [*(item for item in records if item["origin"]["kind"] in ("meeting", "note")),
                                                *entries]
@@ -334,7 +332,7 @@ class ProjectTracker:
             if en:
                 label = "Earlier sources" if history else "Source quotes"
             return f"**{detail_text(project['name'])}｜{label}**\n\n" + _quote_answer(
-                matches, question, term=plan["term"] if plan else None, en=en)
+                matches, question, term=plan["term"] if plan else None, en=en, cited_threads=cited_threads)
         if not records:
             if en:
                 return heading + "\n\nNo verified project evidence yet." + (f" Pending sources · {failed}" if failed else "")
@@ -396,8 +394,8 @@ def _available_sources(db, project_id, *, history=False):
 def _material_quotes(db, project_id, *, history, workspace, chat_prefixes):
     if not workspace and not chat_prefixes:
         return
-    chat_entries = {}
-    order = {}
+    threads = defaultdict(list)
+    groups = {}
     for row in _available_sources(db, project_id, history=history):
         if workspace and row["fingerprint"] is not None:
             yield from _raw_quotes(row, history)
@@ -405,11 +403,20 @@ def _material_quotes(db, project_id, *, history, workspace, chat_prefixes):
             message_id = row["source_key"].rsplit(":", 1)[-1]
             identity = (message_id, row["version"]) if history else message_id
             for item in _raw_quotes(row, history):
-                precedence = (row["version"], item["origin"]["kind"] == "thread")
-                if identity not in order or precedence > order[identity]:
-                    order[identity] = precedence
-                    chat_entries[identity] = item
-    yield from sorted(chat_entries.values(), key=lambda item: item["origin"]["at"], reverse=True)
+                if item["origin"]["kind"] == "thread":
+                    item["thread_key"] = row["source_key"].split(":", 2)[1]
+                    threads[identity].append((row["version"], item))
+                else:
+                    groups[identity] = (row["version"], item)
+    distinct = []
+    for identity, entries in threads.items():
+        # Keep separate discussions with colliding message IDs. A newer group edit still wins.
+        if identity in groups and groups[identity][0] > max(version for version, _ in entries):
+            continue
+        groups.pop(identity, None)
+        distinct.extend(item for _, item in entries)
+    distinct.extend(item for _, item in groups.values())
+    yield from sorted(distinct, key=lambda item: item["origin"]["at"], reverse=True)
 
 
 def _raw_quotes(row, history):
@@ -560,7 +567,7 @@ def _tasks(records, *, en=False):
     return "\n".join(lines) or ("No open tasks found in the available records." if en else "已归档材料中暂无未完成的待办。")
 
 
-def _quote_answer(records, question, *, term=None, en=False):
+def _quote_answer(records, question, *, term=None, en=False, cited_threads=None):
     query = re.sub(r"查看历史原文|查看原文|查原文|看看|原话是什么|的原话|原话|[，。？?!：:]", "", question).strip()
     if term is not None:
         query = term
@@ -574,6 +581,8 @@ def _quote_answer(records, question, *, term=None, en=False):
             quote = ("…" if at else "") + quote[at:at + 180] + ("…" if len(quote) > at + 180 else "")
         citation = _citation({**item, "quote": quote})
         if citation not in lines:
+            if cited_threads is not None and "thread_key" in item and len(lines) < 6:
+                cited_threads.add(item["thread_key"])
             lines.append(citation)
             if len(lines) == 7:
                 return "\n".join(lines[:6]) + ("\n\nMore matches available. Try a narrower keyword."

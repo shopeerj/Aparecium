@@ -38,6 +38,7 @@ flowchart TD
 | 怎么判断自然语言 | `private_intent.py`、`codex_notes.py` | `--private-intent` 开启后在工作流写事务外分类，检查结构、原文片段、请求时限和上下文。模型没有执行工具，查询类型直接传到检索层 |
 | 怎么防止误派会 | `invitations.py`、`meeting.py` | 只按原始私聊解析单条邀请。选项目必须对应已投递的项目列表，带说明的邀请必须有当前目标的有效确认。最终派会再次验证本人、项目和授权 |
 | 消息怎样进入项目 | `project_pilot.py`、`meeting.py`、`skills/project_progress/__init__.py` | 项目有独立 ID。待选队列、连续录入及已绑定项目不混用 |
+| 怎样同步多条讨论 | `team_pilot.py`、`skills/project_progress/thread_registry.py`、`threads.py`、`thread_minutes.py` | `--multi-thread` 按已验证用户和根链接登记。本人提及后按群和回调线程收录。原文按所属项目查询，纪要和控制命令定位单条绑定，发送前复核 |
 | 谁决定派会 | `team_credit.py`、`recall_runtime.py`、`recall.py` | 先核对配置、额度与回执，保留 Zoom 主持人准入及录制控制 |
 | 如何生成纪要 | `codex_notes.py`、[会议规范](../mtgbuddy/skills/meeting_notes/SKILL.md) | 常驻模式使用公司 Codex CLI 的 `gpt-6.2-sol`。生成、复核和修订分开。每版只主动交付一次 |
 | 结论怎样变化 | [项目规范](../mtgbuddy/skills/project_progress/SKILL.md)、`skills/project_progress/tracker.py` | 最新可用证据、冲突并列、确认后更新、旧结论和引文可追溯 |

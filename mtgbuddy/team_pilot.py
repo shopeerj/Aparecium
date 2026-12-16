@@ -162,6 +162,7 @@ class TeamPilot(SeaTalkSmoke):
         self.codex_executable = codex_executable
         self.member_model = model
         self.private_intent = owner_options.get("private_intent", False)
+        self.multi_thread = owner_options.get("multi_thread", False)
         self.member_pdf_uploads = owner_options.get("pdf_uploads")
         self.members_lock = Lock()
         self.pilots = {owner: self.primary}
@@ -201,7 +202,7 @@ class TeamPilot(SeaTalkSmoke):
             db.execute("INSERT OR IGNORE INTO seatalk_owner VALUES (?, ?)", (self.config.app_id, employee))
         return ProjectPilot(inbox, directory, member_config, self.codex_executable, client=self.client,
                             model=self.member_model, pdf_uploads=self.member_pdf_uploads,
-                            private_intent=self.private_intent,
+                            private_intent=self.private_intent, multi_thread=self.multi_thread,
                             recall=self.team_recall if self.team_credit else recall,
                             recall_approval=recall_approval, team_credit=self.team_credit)
 
@@ -259,7 +260,21 @@ class TeamPilot(SeaTalkSmoke):
         return pilot.receive_file(event_id, employee_code, file) if pilot else (200, ACK, False)
 
     def receive_group_event(self, kind, timestamp, event):
-        return self.primary.receive_group_event(kind, timestamp, event)
+        if not self.multi_thread:
+            return self.primary.receive_group_event(kind, timestamp, event)
+        with self.members_lock:
+            pilots = list(self.pilots.values())
+        # A group event never admits a new member. Each existing user checks their own routes.
+        handled = accepted = retry = False
+        for pilot in pilots:
+            result = pilot.receive_group_event(kind, timestamp, event)
+            if result is not None:
+                handled = True
+                retry |= result[0] == 503
+                accepted |= result[2]
+        if retry:
+            return 503, {"error": "temporarily unavailable"}, accepted
+        return (200, ACK, accepted) if handled else None
 
     def run_workers(self, stop, wake):
         """Bound parallelism across owners, serialize state transitions within each owner."""

@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from ...seatalk import RESOURCE_ID, SeaTalkError
 from ...storage import encode, enqueue, trace
 from ..meeting_notes import detail_text
-from . import _matches
+from . import _THREAD_BIND as _BIND, _matches
 from .tracker import _text
 
 
@@ -26,7 +26,6 @@ GUIDE_SECTION = (
     "- **管理同步**　发「线程状态」「暂停线程同步」「继续线程同步」或「解绑线程」。",
 )
 _CONTROL = {"线程状态", "暂停线程同步", "继续线程同步", "解绑线程", "补同步线程"}
-_BIND = re.compile(r"绑定(?:线程)?(?:\s*[：:+＋]?\s*(https?://\S+))?")
 _MENTION_BIND = re.compile(
     r"\s*(?:@\s*Aparecium\s+)?绑定(?:线程)?(?:到\s*([^\r\n]{1,60}?))?[。！]?\s*", re.IGNORECASE,
 )
@@ -49,10 +48,10 @@ def thread_root(url):
     return values[0]
 
 
-def _binding(db, owner):
+def _binding(db, owner, thread_id):
     return db.execute(
         """SELECT b.*, p.name FROM project_thread_binding AS b JOIN projects AS p ON p.id=b.project_id
-           WHERE b.owner=? AND p.owner=b.owner""", (owner,),
+           WHERE b.owner=? AND b.thread_id=? AND p.owner=b.owner""", (owner, thread_id),
     ).fetchone()
 
 
@@ -70,7 +69,20 @@ def _retire(db, binding):
            SELECT project_id,source_key FROM project_sources WHERE project_id=? AND source_key LIKE ?""",
         (binding["project_id"], _source_prefix(binding) + "%"),
     )
-    db.execute("DELETE FROM project_thread_binding WHERE owner=?", (binding["owner"],))
+    db.execute("DELETE FROM project_thread_binding WHERE owner=? AND thread_id=?",
+               (binding["owner"], binding["thread_id"]))
+
+
+def _withdraw_offers(db, owner, group, timestamp):
+    for row in db.execute(
+        "SELECT message_id FROM project_thread_offer WHERE owner=? AND group_id=? AND sent_at<=?",
+        (owner, group, timestamp),
+    ):
+        job = f"thread-offer:{row['message_id']}"
+        db.execute("UPDATE jobs SET state='blocked' WHERE job_key=? AND state='queued'", (job,))
+        db.execute("DELETE FROM project_pending WHERE owner=? AND event_id=?", (owner, job))
+    db.execute("DELETE FROM project_thread_offer WHERE owner=? AND group_id=? AND sent_at<=?",
+               (owner, group, timestamp))
 
 
 def _link(message_id):
@@ -80,7 +92,11 @@ def _link(message_id):
 
 
 class ThreadSync:
-    def __init__(self, owner, root_link, *, reader=None, clock=time.time, callback_route=None):
+    multi = False
+    guide = GUIDE_SECTION
+
+    def __init__(self, owner, root_link, *, reader=None, clock=time.time, callback_route=None, dynamic=False):
+        self.dynamic = dynamic
         self.owner = owner
         self.thread_id = thread_root(root_link)
         self.reader = reader
@@ -130,10 +146,7 @@ class ThreadSync:
         match = _BIND.fullmatch(command)
         if not match and command not in _CONTROL:
             return None
-        binding = _binding(db, self.owner)
-        if binding and binding["thread_id"] != self.thread_id:
-            if command != "解绑线程":
-                return "已有绑定与本次开放的线程不同。请先发送「解绑线程」。"
+        binding = _binding(db, self.owner, self.thread_id)
         if match:
             if project is None:
                 return "请先指定项目，例如「Atlas：绑定线程」。"
@@ -159,17 +172,25 @@ class ThreadSync:
                    VALUES (?, ?, ?, ?, 'pending', ?)""",
                 (self.owner, project["id"], secrets.token_hex(16), self.thread_id, now),
             )
-            binding = _binding(db, self.owner)
+            binding = _binding(db, self.owner, self.thread_id)
         offer = db.execute(
             "SELECT * FROM project_thread_offer WHERE owner=? AND thread_id=?", (self.owner, self.thread_id),
         ).fetchone()
         if offer:
-            self._activate(db, offer["group_id"], offer["message_id"], now)
+            if self.dynamic:
+                db.execute("UPDATE project_thread_binding SET mention_only=1 WHERE owner=? AND thread_id=?",
+                           (self.owner, self.thread_id))
+            self._activate(db, offer["group_id"], offer["message_id"], max(now, offer["sent_at"]))
             return self._active_text(binding["name"])
+        self._clear_offer(db)
         trace(db, None, "seatalk_thread", "pass", "owner_binding_requested")
         return self._pending_text(project["name"])
 
     def _pending_text(self, name):
+        if self.dynamic:
+            return (f"**{detail_text(name)}｜已登记 SeaTalk 线程**\n\n"
+                    "请在目标线程中提及我，并在「绑定」后附上根消息链接。确认后只同步新回复。\n\n"
+                    f"@Aparecium 绑定 {_link(self.thread_id)}")
         return (f"**{detail_text(name)}｜已登记 SeaTalk 线程**\n\n"
                 "SeaTalk 推送该线程的新消息后，我会确认同步已开始。"
                 "如果这个线程还没有提及过我，请在其中发送「@Aparecium 绑定」。\n\n"
@@ -180,10 +201,13 @@ class ThreadSync:
         return f"已绑定「{name}」的指定线程，开始同步新消息。\n\n发送「{name}：查看原文 关键词」可核对原消息。"
 
     def _clear_offer(self, db):
-        db.execute("DELETE FROM project_thread_offer WHERE owner=?", (self.owner,))
+        db.execute("DELETE FROM project_thread_offer WHERE owner=? AND thread_id=?",
+                   (self.owner, self.thread_id))
         requests = db.execute("SELECT id,content FROM project_pending WHERE owner=?", (self.owner,))
         db.executemany("DELETE FROM project_pending WHERE id=?", [
             (row["id"],) for row in requests if self.is_binding(row["content"])
+            and (not self.dynamic or _BIND.fullmatch(row["content"])[1])
+            and not self.binding_error(row["content"])
         ])
 
     def _control(self, db, command, event_id, project, binding):
@@ -213,7 +237,8 @@ class ThreadSync:
         state = "paused" if command == "暂停线程同步" else "active"
         if binding["state"] != state:
             since = int(self.clock()) + 1 if state == "active" else binding["since"]
-            db.execute("UPDATE project_thread_binding SET state=?, since=? WHERE owner=?", (state, since, self.owner))
+            db.execute("UPDATE project_thread_binding SET state=?, since=? WHERE owner=? AND thread_id=?",
+                       (state, since, self.owner, self.thread_id))
             trace(db, None, "seatalk_thread", "pass", f"owner_{state}")
         if state == "paused":
             return f"已暂停「{name}」的线程同步。暂停前的原文仍可查询。"
@@ -226,16 +251,11 @@ class ThreadSync:
             return False
         if self.callback_group_id is not None and group != self.callback_group_id:
             return False
-        binding = _binding(db, self.owner)
-        if binding and binding["thread_id"] != self.thread_id:
-            return False
+        binding = _binding(db, self.owner, self.thread_id)
         if kind == REMOVED:
             if not _epoch(timestamp):
                 return False
-            db.execute(
-                "DELETE FROM project_thread_offer WHERE owner=? AND group_id=? AND sent_at<=?",
-                (self.owner, group, timestamp),
-            )
+            _withdraw_offers(db, self.owner, group, timestamp)
             if not binding or group != binding["group_id"] or timestamp < binding["bound_at"]:
                 return False
             _retire(db, binding)
@@ -257,12 +277,7 @@ class ThreadSync:
         if body is None:
             return False
         sender = message["sender"]
-        tagged = message["text"].get("mentioned_list")
-        mentioned_here = (isinstance(tagged, list) and any(
-            isinstance(person, dict) and str(person.get("username", "")).casefold() == "aparecium"
-            and not person.get("employee_code") for person in tagged
-        ))
-        mention = _MENTION_BIND.fullmatch(body) if kind == MENTION or mentioned_here else None
+        mention = _MENTION_BIND.fullmatch(body) if kind == MENTION or _mentioned(message) else None
         if mention and sender.get("employee_code") != self.owner:
             return False
         project_hint = mention[1].strip().strip("「」").strip() if mention and mention[1] else None
@@ -275,11 +290,13 @@ class ThreadSync:
             })
             return True
         if binding["state"] == "pending" and sent >= binding["since"]:
+            if self.dynamic and not mention:
+                return False
             self._activate(db, group, mid if mention else None, sent)
             enqueue(db, f"thread-bound:{binding['binding_key']}", "send",
                     payload={"chat": self.owner, "text": self._active_text(binding["name"])})
             if not mention:
-                self._index(db, _binding(db, self.owner), message, reply_share_id=reply_share_id)
+                self._index(db, _binding(db, self.owner, self.thread_id), message, reply_share_id=reply_share_id)
             return True
         if binding["state"] == "active" and group == binding["group_id"]:
             return self._index(db, binding, message, reply_share_id=reply_share_id)
@@ -294,7 +311,8 @@ class ThreadSync:
         key = f"thread-offer:{mid}"
         if db.execute("SELECT 1 FROM jobs WHERE job_key=?", (key,)).fetchone():
             return False
-        offer = db.execute("SELECT * FROM project_thread_offer WHERE owner=?", (self.owner,)).fetchone()
+        offer = db.execute("SELECT * FROM project_thread_offer WHERE owner=? AND thread_id=?",
+                           (self.owner, self.thread_id)).fetchone()
         if offer:
             if not project_hint or offer["thread_id"] != self.thread_id or offer["group_id"] != group or sent < offer["sent_at"]:
                 enqueue(db, key, "send", payload={"chat": self.owner, "text": "已收到绑定请求。请在私聊选择这个线程的项目。"})
@@ -302,7 +320,8 @@ class ThreadSync:
             previous = f"thread-offer:{offer['message_id']}"
             db.execute("UPDATE jobs SET state='blocked' WHERE job_key=? AND state='queued'", (previous,))
             db.execute("DELETE FROM project_pending WHERE owner=? AND event_id=?", (self.owner, previous))
-            db.execute("DELETE FROM project_thread_offer WHERE owner=?", (self.owner,))
+            db.execute("DELETE FROM project_thread_offer WHERE owner=? AND thread_id=?",
+                       (self.owner, self.thread_id))
         db.execute("INSERT INTO project_thread_offer VALUES (?, ?, ?, ?, ?)", (self.owner, self.thread_id, group, mid, sent))
         enqueue(db, key, "seatalk", payload={
             "id": key, "sender": self.owner, "chat": self.owner, "chat_type": "private",
@@ -314,7 +333,10 @@ class ThreadSync:
     def _activate(self, db, group, mid, sent):
         db.execute(
             """UPDATE project_thread_binding SET group_id=?, state='active', nonce=NULL, expires=NULL,
-               bound_at=?, binding_message=? WHERE owner=?""", (group, sent, mid, self.owner),
+               bound_at=?, binding_message=?, callback_thread_id=?,
+               since=CASE WHEN ? THEN MAX(since, ?) ELSE since END
+               WHERE owner=? AND thread_id=?""",
+            (group, sent, mid, self.callback_thread_id, self.dynamic, sent, self.owner, self.thread_id),
         )
         self._clear_offer(db)
         trace(db, None, "seatalk_thread", "pass", "owner_binding_verified")
@@ -327,7 +349,8 @@ class ThreadSync:
                 or mid == binding["binding_message"] or not _epoch(sent) or sent < binding["since"]):
             return False
         body = _message_body(message)
-        if body is None or _MENTION_BIND.fullmatch(body) or _LEGACY_PROOF.search(body):
+        if (body is None or _MENTION_BIND.fullmatch(body) or _LEGACY_PROOF.search(body)
+                or re.fullmatch(r"\s*(?:@\s*Aparecium\s+)?绑定(?:线程)?\s+https?://\S+\s*", body, re.I)):
             return False
         sender, text = message["sender"], message["text"]
         edited = text.get("last_edited_time")
@@ -340,19 +363,21 @@ class ThreadSync:
         if previous is not None and version <= previous:
             return False
         name = sender.get("name")
-        speaker = "RJ" if sender.get("employee_code") == self.owner else (
+        speaker = ("我" if self.dynamic else "RJ") if sender.get("employee_code") == self.owner else (
             _text(name.strip()) if isinstance(name, str) and name.strip() and len(name) <= 80 else "发言者待核对"
         )
         if isinstance(reply_share_id, str) and RESOURCE_ID.fullmatch(reply_share_id):
             link_id = reply_share_id
         else:
-            link_id = self.thread_id if self.callback_group_id is not None else mid
+            link_id = self.thread_id if self.callback_group_id is not None and not binding["mention_only"] else mid
         entry = {
             "kind": "thread", "title": "SeaTalk 线程", "at": datetime.fromtimestamp(sent, timezone.utc).isoformat(),
             "anchor": "已编辑" if edited == version and version > sent else "", "speaker": speaker, "offset": 0,
-            "url": _link(link_id), "text": _text(body),
+            "url": "" if binding["mention_only"] and not reply_share_id else _link(link_id), "text": _text(body),
             "thread_root_link": link_id == self.thread_id,
         }
+        if self.dynamic:
+            entry["anchor"] = f"第 {binding['slot']} 条" + (" · 已编辑" if entry["anchor"] else "")
         db.execute(
             """INSERT INTO project_sources(project_id,source_key,version,state,evidence,statements)
                VALUES (?, ?, ?, 'indexed', ?, '[]')""",
@@ -362,7 +387,7 @@ class ThreadSync:
         return True
 
     def _refresh_binding(self, db, payload):
-        binding = _binding(db, self.owner)
+        binding = _binding(db, self.owner, self.thread_id)
         if self.reader and binding and (
             binding["binding_key"], binding["thread_id"], binding["state"], binding["since"], payload["chat"]
         ) == (payload["binding_key"], self.thread_id, "active", payload["since"], self.owner):
@@ -400,6 +425,14 @@ class ThreadSync:
         if self.clock() - binding["since"] > _REPLY_HISTORY:
             result += "SeaTalk 只提供最近七天内可见的回复，更早的消息可能有缺口。"
         return result
+
+
+def _mentioned(message):
+    tagged = message["text"].get("mentioned_list")
+    return (isinstance(tagged, list) and any(
+        isinstance(person, dict) and str(person.get("username", "")).casefold() == "aparecium"
+        and not person.get("employee_code") for person in tagged
+    ))
 
 
 def _message_body(message):
