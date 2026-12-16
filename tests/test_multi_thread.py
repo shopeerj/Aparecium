@@ -96,6 +96,13 @@ class MultiThreadTests(unittest.TestCase):
             run.prove(port, "first-share")
             self.assertEqual([r["state"] for r in run.rows()], ["active", "active"])
             self.assertIn("已归入", run.chat(port, "Atlas：绑定 " + FIRST))
+            delivered = len(run.recipients)
+            empty = run.chat(port, "Demo AI Assistant：线程纪要 2")
+            self.assertEqual(len(run.recipients), delivered + 1)
+            self.assertIn("Demo AI Assistant：线程纪要 2", empty)
+            for phrase in ("北京时间", "同步前", "无需重新绑定"):
+                self.assertIn(phrase, empty)
+            self.assertFalse(run.model.inputs)
             run.event(port, message("same-mid", "样例甲周五", START+1, thread="first-share"))
             run.event(port, message("same-mid", "样例乙周二", START+1, thread="second-callback"))
             self.assertIn("请选择一条", run.chat(port, "Demo AI Assistant：线程纪要"))
@@ -304,10 +311,12 @@ class MultiThreadTests(unittest.TestCase):
             run.chat(port, "新建项目 Atlas")
             run.chat(port, "Atlas: 绑定 " + FIRST)
             run.prove(port, "first-share")
+            # Empty discussions now answer immediately. Queue an actual summary before rebinding.
+            run.event(port, message("original", "上一轮文字", START+1, thread="first-share"))
             pilot = run.pilot.primary
             with pilot.workflow_store.connect(write=True) as db:
                 project = db.execute("SELECT * FROM projects WHERE owner=?", (OWNER,)).fetchone()
-                pilot.thread_sync.command(db, "线程纪要", "queued", project)
+                self.assertIn("正在整理", pilot.thread_sync.command(db, "线程纪要", "queued", project))
                 pilot.thread_sync.command(db, "解绑线程", "unlink", project)
                 pilot.thread_sync.command(db, "绑定 " + FIRST, "rebind", project)
             for msg, kind in ((message("again", "绑定", START, thread="first-share"), MENTION),

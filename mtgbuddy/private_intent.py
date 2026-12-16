@@ -347,7 +347,8 @@ def _english_tips(workflow, *, overview=False):
                           "Mention “@Aparecium 绑定” there. If prompted, check the link and reply “确认” in private. "
                           "Already mentioned me? Send “线程状态” and follow the prompt, e.g. “确认绑定 2”. "
                           "Use “线程状态” to list threads, “Atlas: 线程纪要 2” for a summary, "
-                          "and “暂停线程同步 2”, “继续线程同步 2” or “解绑线程 2” to manage one thread.")
+                          "and “暂停线程同步 2”, “继续线程同步 2” or “解绑线程 2” to manage one thread. "
+                          "Summaries cover new text replies received after syncing starts, excluding binding commands.")
     if overview:
         # Keep literal command names in the full guide.
         tips.update({

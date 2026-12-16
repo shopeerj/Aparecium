@@ -1,6 +1,8 @@
 """Summarize one authorized thread without changing the project decision log."""
 import json
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from ...storage import trace
 from ..meeting_notes import detail_text
@@ -21,7 +23,7 @@ _TASK_STATUS = {
 
 def _binding(db, owner, project_id, thread_id):
     return db.execute(
-        """SELECT b.binding_key,p.name FROM project_thread_binding AS b
+        """SELECT b.binding_key,p.name,b.since,b.state FROM project_thread_binding AS b
            JOIN projects AS p ON p.id=b.project_id AND p.owner=b.owner
            WHERE b.owner=? AND b.project_id=? AND b.thread_id=? AND b.state IN ('active','paused')""",
         (owner, project_id, thread_id),
@@ -50,7 +52,7 @@ def snapshot(db, owner, project_id, thread_id):
             break
         selected.append(source)
         remaining -= size
-    return binding["binding_key"], binding["name"], selected[::-1], len(recent)
+    return binding["binding_key"], binding["name"], selected[::-1], len(recent), binding["since"], binding["state"]
 
 
 def still_available(db, owner, project_id, thread_id, binding_key, versions):
@@ -61,10 +63,23 @@ def still_available(db, owner, project_id, thread_id, binding_key, versions):
     return all(latest.get(key) == version for key, version in versions)
 
 
+def empty_reply(name, since, state, slot=None):
+    title = f"**{detail_text(name)}｜线程纪要**"
+    if state == "paused":
+        return f"{title}\n\n同步已暂停，目前没有可整理的文字。恢复同步后，我会接收新回复。"
+    start = datetime.fromtimestamp(since, ZoneInfo("Asia/Shanghai"))
+    command = f"{detail_text(name)}：线程纪要" + (f" {slot}" if slot else "")
+    return (f"{title}\n\n自 {start:%m 月 %d 日 %H:%M:%S}（北京时间）起，我还没收到可整理的文字回复。"
+            f"\n\n绑定指令和同步前的讨论不计入纪要。等线程里有新文字回复后，再发「{command}」即可，无需重新绑定。")
+
+
 def summarize(model, saved, request_id):
-    _, name, rows, total = saved
+    _, name, rows, total, since, state = saved
     if not rows:
-        return [f"**{detail_text(name)}｜线程纪要**\n\n当前线程还没有可整理的文字消息。"]
+        title = f"**{detail_text(name)}｜线程纪要**"
+        if total:
+            return [f"{title}\n\n最新一条文字超出了单次整理上限。请先查看线程原文。"]
+        return [empty_reply(name, since, state)]
     evidence = {str(i): entry for i, (_, _, entry) in enumerate(rows, 1)}
     model_input = {ref: {field: entry[field] for field in ("kind", "title", "at", "speaker", "text")}
                    for ref, entry in evidence.items()}

@@ -131,15 +131,18 @@ class MeetingWorkflow:
                    AND (? OR kind!='project_file_index')
                    AND (? OR kind!='project_answer')
                    AND (? OR kind!='project_index')
-                   AND (NOT ? OR kind NOT IN ('generate','review'))
+                   AND (NOT ? OR (kind NOT IN ('generate','review')
+                                   AND NOT (kind='project_index' AND meeting_id IS NOT NULL)))
                    AND kind NOT IN ('project_thread_refresh','project_thread_minutes','private_intent')
-                   ORDER BY CASE WHEN kind IN ('seatalk','recall') THEN 0
+                   ORDER BY CASE WHEN kind IN ('seatalk','recall') THEN -1
+                                 WHEN id=? THEN 0
                                  WHEN kind='project_file_index' THEN 2
                                  WHEN kind IN ('project_read','project_index') THEN 3
                                  WHEN kind='project_answer' THEN 4 ELSE 1 END, id LIMIT 1""",
                 (self.project_research is not None or self.workspace_import is not None, self.workspace_import is not None,
                  self.project_research is not None or self.project_tracker is not None,
-                 self.project_tracker is not None, computing),
+                 self.project_tracker is not None, computing,
+                 self.notes_pending[0][0] if self.notes_pending else None),
             ).fetchone()
             if not job:
                 return False
@@ -163,7 +166,7 @@ class MeetingWorkflow:
                 # The durable job stays queued. Re-check permission, revision and
                 # transcript on resume, including after a process restart.
                 return True
-            if job["kind"] in ("generate", "review"):
+            if self.notes_pending and self.notes_pending[0][0] == job["id"]:
                 self.notes_pending = None
             duration_ms = (time.monotonic_ns() - started) // 1_000_000
             db.execute(
@@ -423,12 +426,25 @@ class MeetingWorkflow:
                     if (meeting["note_revision"] != payload["version"] or not meeting["notes"]
                             or meeting["sender"] != self.binding.sender or meeting["chat"] != self.binding.chat):
                         return
-                    archive = self.project_tracker.index_meeting(db, meeting, payload["version"], self.binding.sender)
-                    if not meeting["closed"]:
-                        note = self.store.load(meeting["notes"])
-                        note["archive"] = archive
-                        saved = self.store.save(meeting["id"], "notes-v2", note)
-                        db.execute("UPDATE meetings SET notes=? WHERE id=?", (saved, meeting["id"]))
+                    retry = payload.get("archive_retry", False)
+                    if retry and (not meeting["closed"] or not self._authorized(db, meeting)
+                                  or meeting["project_id"] != payload["project_id"]
+                                  or not db.execute("SELECT 1 FROM jobs WHERE job_key=? AND state='done'",
+                                                    (note_job_key("notes", meeting, 1),)).fetchone()):
+                        return "blocked"
+
+                    def interpret(evidence, topics, **kwargs):
+                        return self._notes_call(job, self.project_tracker.model.interpret_project,
+                                                evidence, topics, **kwargs)
+
+                    archive = self.project_tracker.index_meeting(db, meeting, payload["version"], self.binding.sender,
+                                                                 retry=retry, run=interpret)
+                    if retry:
+                        if not archive or not archive["indexed"]:
+                            return "blocked"
+                        self.project_tracker.save_archive(db, meeting, archive)
+                    elif not meeting["closed"]:
+                        self.project_tracker.save_archive(db, meeting, archive)
                         self._queue_note(db, self._meeting(db, meeting["id"]))
                     # Old post-delivery jobs can still finish indexing without a second private reply.
                     return
@@ -785,12 +801,12 @@ class MeetingWorkflow:
         trace(db, meeting["id"], "note_reissue", "pass", "reprocessed_flagged_note_from_final_transcript")
         self._advance(db, meeting["id"])
 
-    def _notes_call(self, job, method, *args):
+    def _notes_call(self, job, method, *args, **kwargs):
         if self.notes_pool is None:
-            return method(*args)
-        signature = (job["id"], hashlib.sha256(encode(args).encode()).digest())
+            return method(*args, **kwargs)
+        signature = (job["id"], hashlib.sha256(encode([args, kwargs]).encode()).digest())
         if self.notes_pending is None or self.notes_pending[0] != signature:
-            self.notes_pending = signature, self.notes_pool.submit(method, *args)
+            self.notes_pending = signature, self.notes_pool.submit(method, *args, **kwargs)
             raise _NotesPending
         return self.notes_pending[1].result()
 
@@ -942,10 +958,16 @@ class MeetingWorkflow:
                                         or payload["note_page"] == payload["page_count"]):
             db.execute("UPDATE meetings SET closed=1 WHERE id=?", (meeting_id,))
             trace(db, meeting_id, "delivery", "pass", "delivered_to_origin_chat")
-            if self.project_tracker and meeting["project_id"] and "archive" not in self.store.load(meeting["notes"]):
+            if self.project_tracker and meeting["project_id"]:
                 version = meeting["note_revision"]
-                enqueue(db, f"project-meeting:{meeting_id}:{version}", "project_index", meeting_id,
-                        {"chat": meeting["chat"], "version": version})
+                archive = self.store.load(meeting["notes"]).get("archive")
+                if archive is None:
+                    enqueue(db, f"project-meeting:{meeting_id}:{version}", "project_index", meeting_id,
+                            {"chat": meeting["chat"], "version": version})
+                elif archive.get("retry_timeout"):
+                    enqueue(db, f"archive-retry:{meeting_id}:{version}", "project_index", meeting_id,
+                            {"chat": meeting["chat"], "version": version, "archive_retry": True,
+                             "project_id": meeting["project_id"]})
 
     def _status(self, db, meeting):
         if meeting["problem"] == "user_left":
