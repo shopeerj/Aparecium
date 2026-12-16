@@ -152,6 +152,22 @@ CREATE TABLE IF NOT EXISTS project_thread_proof (
     message_id TEXT NOT NULL,
     PRIMARY KEY(owner,group_id,callback_id,message_id)
 );
+CREATE TABLE IF NOT EXISTS project_thread_review (
+    owner TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    callback_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    binding_key TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    short_reply INTEGER NOT NULL DEFAULT 0,
+    prompt_name TEXT,
+    prompt_key TEXT,
+    prompt_at INTEGER,
+    PRIMARY KEY(owner,group_id,callback_id,binding_key),
+    FOREIGN KEY(owner,group_id,callback_id,message_id)
+        REFERENCES project_thread_proof(owner,group_id,callback_id,message_id)
+);
 CREATE TABLE IF NOT EXISTS project_group_binding (
     owner TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),

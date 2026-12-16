@@ -78,7 +78,7 @@ class MultiThreadTests(unittest.TestCase):
             guide = run.chat(port, "/help")
             self.assertEqual(run.formats[-1], "interactive_message")
             self.assertIn("上传 PDF", guide)
-            for term in ("项目名：绑定", "绑定 根消息链接", "线程纪要 2", "解绑线程 2", "再次查看完整指南"):
+            for term in ("项目名：绑定", "绑定 根消息链接", "线程纪要 2", "解绑线程 2", "确认绑定 2", "再次查看完整指南"):
                 self.assertIn(term, guide)
             self.assertNotIn("补同步", guide)
             run.chat(port, "新建项目 Atlas")
@@ -315,3 +315,200 @@ class MultiThreadTests(unittest.TestCase):
                 pilot.receive_group_event(kind, START+2, {"group_id": GROUP, "message": msg})
             self.assertTrue(pilot._thread_job())
             self.assertFalse(run.model.inputs)
+
+    def test_private_review_then_new_replies_and_minutes_only(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Demo AI")
+            self.assertIn("@Aparecium 绑定", run.chat(port, "Demo AI: 绑定 " + FIRST))
+            run.prove(port, "opaque")
+            self.assertIn("回复「确认」", run.outgoing[-1])
+            self.assertIn(FIRST, run.outgoing[-1])
+            self.assertIn("Demo AI", run.outgoing[-1])
+            self.assertEqual(run.recipients[-1], OWNER)
+            run.event(port, message("early", "样例提前", START, thread="opaque"))
+            run.now += 3
+            self.assertIn("已绑定", run.chat(port, "确认"))
+            self.assertEqual(run.rows()[0]["since"], run.now)
+            run.event(port, message("late", "样例延迟", START+1, thread="opaque"))
+            run.event(port, message("wrong", "样例错群", run.now+1, thread="opaque"), group="another")
+            run.event(port, message("right", "样例正确", run.now+1, thread="opaque"))
+            self.assertNotIn("已绑定", run.chat(port, "确认"))
+            run.prove(port, "opaque")
+            run.chat(port, "Demo AI：线程纪要")
+            self.assertEqual(run.model.inputs, [["样例正确"]])
+            self.assertIn("样例正确", run.chat(port, "Demo AI：查看原文 样例"))
+            self.assertEqual(len(run.rows()), 1)
+            self.assertEqual(run.reads, [])
+
+    def test_mention_choices_are_user_scoped_and_cannot_be_guessed(self):
+        run = self.runbot
+        with run.team() as port:
+            for user in (MEMBER, OWNER):
+                run.chat(port, "新建项目 Atlas", employee=user)
+                run.chat(port, "Atlas: 绑定 " + FIRST, employee=user)
+            run.chat(port, "Atlas: 绑定 " + SECOND)
+            run.prove(port, "opaque", signature="", expected=401)
+            run.prove(port, "opaque", employee="stranger")
+            run.chat(port, "确认绑定 1")
+            self.assertEqual([r["state"] for r in run.rows()], ["pending", "pending"])
+            run.prove(port, "opaque")
+            self.assertIn("确认绑定 序号", run.outgoing[-1])
+            run.chat(port, "确认绑定 1", employee=MEMBER)
+            self.assertEqual(run.rows(MEMBER)[0]["state"], "pending")
+            for cmd in ("确认", "2", "确认绑定 999"):
+                run.chat(port, cmd)
+                self.assertEqual([r["state"] for r in run.rows()], ["pending", "pending"])
+            self.assertIn("已绑定", run.chat(port, "确认绑定 2"))
+            run.chat(port, "确认绑定 1")
+            self.assertEqual([r["state"] for r in run.rows()], ["pending", "active"])
+            run.chat(port, "解绑线程 2")
+            run.prove(port, "opaque")  # Replayed mention must not pair with the remaining slot.
+            run.chat(port, "确认绑定 1")
+            self.assertEqual(run.rows()[0]["state"], "pending")
+
+    def test_unrelated_turn_rename_expiry_and_undelivered_review(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Atlas")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            run.prove(port, "opaque")
+            run.chat(port, "/help")
+            self.assertIn("线程状态", run.chat(port, "确认"))
+            run.chat(port, "线程状态")
+            run.chat(port, "项目改名 Atlas：Beta")
+            self.assertIn("线程状态", run.chat(port, "确认绑定 1"))
+            self.assertIn("Beta", run.chat(port, "线程状态"))
+            run.now += 601
+            self.assertIn("线程状态", run.chat(port, "确认绑定 1"))
+            run.chat(port, "线程状态")
+            with run.pilot.workflow_store.connect(write=True) as db:
+                db.execute("UPDATE jobs SET state='blocked' WHERE job_key IN (SELECT prompt_key FROM project_thread_review)")
+            self.assertIn("线程状态", run.chat(port, "确认"))
+            self.assertEqual(run.rows()[0]["state"], "pending")
+            self.assertIn("回复「确认」", run.chat(port, "Beta: 线程纪要"))
+            self.assertIn("已绑定", run.chat(port, "确认"))
+
+    def test_ambiguous_routes_and_revocation_prevent_stale_confirmation(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Atlas")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            run.prove(port, "A")
+            run.prove(port, "B")
+            self.assertIn("无法区分", run.chat(port, "确认绑定 1"))
+            self.assertEqual(run.rows()[0]["state"], "pending")
+            run.submit(port, REMOVED, {"group_id": GROUP})
+            run.chat(port, "确认绑定 1")
+            self.assertEqual(run.rows()[0]["state"], "pending")
+            run.prove(port, "C")
+            run.chat(port, "解绑线程 1")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            run.prove(port, "C")
+            run.chat(port, "确认绑定 2")
+            self.assertEqual(run.rows()[0]["state"], "pending")
+            run.prove(port, "D")
+            run.prove(port, "E")
+            run.prove(port, "E", FIRST, mid="explicit")
+            self.assertEqual(run.rows()[0]["callback_thread_id"], "E")
+            self.assertEqual(run.rows()[0]["state"], "active")
+
+    def _old_prompt(self, *, status="done", duplicate=False):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Atlas")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            with run.pilot.workflow_store.connect(write=True) as db:
+                db.execute("DELETE FROM settings WHERE name='thread_review_migrated'")
+                db.execute("DROP TABLE project_thread_review")
+                for i in range(2 if duplicate else 1):
+                    mid = "old-" + str(i)
+                    db.execute("INSERT INTO project_thread_proof VALUES(?,?,?,?)", (OWNER, GROUP, "callback"+str(i), mid))
+                    db.execute("INSERT INTO jobs(job_key,kind,state,payload) VALUES(?,'send',?,'{}')",
+                               ("thread-prompt:" + mid, status))
+
+    def test_upgrade_explicit_confirmation_without_second_mention(self):
+        self._old_prompt()
+        run = self.runbot
+        with run.team() as port:
+            self.assertEqual(run.rows()[0]["state"], "pending")
+            self.assertIn("已绑定", run.chat(port, "确认绑定 1"))
+            self.assertEqual(run.rows()[0]["callback_thread_id"], "callback0")
+            self.assertEqual(run.rows()[0]["thread_id"], "first-share")
+            run.chat(port, "解绑线程 1")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+        with run.team() as port:
+            run.chat(port, "确认绑定 2")
+            self.assertEqual(run.rows()[0]["state"], "pending")
+
+    def test_upgrade_short_confirmation_needs_a_new_delivered_question(self):
+        self._old_prompt()
+        run = self.runbot
+        with run.team() as port:
+            self.assertIn("线程状态", run.chat(port, "确认"))
+            self.assertIn("回复「确认」", run.chat(port, "线程状态"))
+        with run.team() as port:
+            self.assertIn("已绑定", run.chat(port, "确认"))
+            run.event(port, message("after", "升级样例", START+2, thread="callback0"))
+            self.assertIn("升级样例", run.chat(port, "Atlas: 查看原文 样例"))
+
+    def test_upgrade_ambiguous_or_failed_old_prompts_cannot_activate(self):
+        for status, duplicate in (("blocked", False), ("done", True)):
+            with self.subTest(status=status, duplicate=duplicate), tempfile.TemporaryDirectory() as root:
+                self.runbot = run = Replay(Path(root))
+                self._old_prompt(status=status, duplicate=duplicate)
+                with run.team() as port:
+                    self.assertNotIn("回复「确认」", run.chat(port, "线程状态"))
+                    run.chat(port, "确认绑定 1")
+                    self.assertEqual(run.rows()[0]["state"], "pending")
+
+    def test_zoom_confirmation_and_thread_confirmation_stay_separate(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Atlas")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            with run.pilot.workflow_store.connect(write=True) as db:
+                project = db.execute("SELECT id FROM projects").fetchone()[0]
+                db.execute("INSERT INTO join_confirmation VALUES(?,?,?,?,?,?,?,?,?)",
+                           (OWNER, OWNER, project, "Atlas", "fixture", "https://zoom.us/j/10000000001",
+                            "确认代听 Atlas 0001", run.now+60, "registered"))
+            run.prove(port, "opaque")
+            self.assertIn("确认绑定 1", run.outgoing[-1])
+            run.chat(port, "确认")
+            self.assertEqual(run.rows()[0]["state"], "pending")
+            self.assertIn("已绑定", run.chat(port, "确认绑定 1"))
+            with run.pilot.workflow_store.connect() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM meetings").fetchone())
+                self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE kind='dispatch'").fetchone())
+
+    def test_expired_proof_and_later_registration_cannot_inherit_a_choice(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Atlas")
+            run.chat(port, "Atlas: 绑定 " + FIRST)
+            run.prove(port, "opaque")
+            run.chat(port, "Atlas: 绑定 " + SECOND)
+            run.chat(port, "确认绑定 2")
+            self.assertEqual([r["state"] for r in run.rows()], ["pending", "pending"])
+            run.now += 7*86400+1
+            self.assertNotIn("回复「确认」", run.chat(port, "线程状态"))
+            run.chat(port, "确认绑定 1")
+            self.assertEqual([r["state"] for r in run.rows()], ["pending", "pending"])
+
+    def test_status_recovery_keeps_legacy_route_and_rejects_unrelated_thread(self):
+        run = self.runbot
+        with run.team() as port:
+            run.chat(port, "新建项目 Old")
+            run.chat(port, "Old: 绑定 " + ROOT_LINK)
+            run.event(port, message("old", "原讨论", START+1, thread="old-callback"), group="old-group")
+            before = run.rows()[0]
+            run.chat(port, "新建项目 New")
+            run.chat(port, "New: 绑定 " + SECOND)
+            run.prove(port, "new-callback")
+            self.assertIn("回复「确认」", run.chat(port, "线程状态"))
+            self.assertIn("已绑定", run.chat(port, "确认"))
+            self.assertEqual(run.rows()[0], before)
+            run.event(port, message("new", "新讨论", START+2, thread="new-callback"))
+            self.assertIn("未找到", run.chat(port, "Old: 查看原文 新讨论"))
+            self.assertIn("新讨论", run.chat(port, "New: 查看原文 新讨论"))
+            self.assertEqual(run.reads, [])

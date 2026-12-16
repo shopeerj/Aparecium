@@ -76,7 +76,7 @@ class PrivateGuidance:
         if queries:
             self.tips["query"] = ("查项目", "发「项目名：最新进展和待办？」或「项目名：查看原文 关键词」。")
         if thread:
-            tip = ("发「项目名：绑定 根消息链接」，按提示确认。发「线程状态」查看序号，用「项目名：线程纪要 2」总结讨论。"
+            tip = ("私聊发「项目名：绑定 根消息链接」，在线程发「@Aparecium 绑定」。已提及可发「线程状态」继续确认。"
                    if thread == "multi" else "发「项目名：绑定 线程分享链接」，再用「项目名：线程纪要」查看讨论。")
             self.tips["thread"] = ("同步线程", tip)
         if group:
