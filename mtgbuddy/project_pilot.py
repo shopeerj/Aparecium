@@ -16,6 +16,7 @@ from .skills.project_progress.groups import GroupSync
 from .skills.project_progress.threads import EVENTS as THREAD_EVENTS, MENTION, REMOVED, ThreadSync
 from .skills.project_progress.tracker import ProjectTracker
 from .skills.project_progress.workspace import WorkspaceImport
+from . import private_tasks as tasks
 from .storage import EventConflict, Store, enqueue, trace
 from .webhooks import validate_event
 
@@ -46,17 +47,19 @@ class ProjectReplies:
 
     def _send(self, data):
         try:
-            self.client.reply(self.owner, data["text"], card_title=data.get("card_title"))
+            options = {"thread_id": data["dm_thread"]} if data.get("dm_thread") else {}
+            mid = self.client.reply(self.owner, data["text"], card_title=data.get("card_title"), **options)
         except SeaTalkError as error:
             raise ProviderFailure(str(error), uncertain=error.uncertain) from None
-        return {"accepted": True}, None
+        return {"accepted": True, **({"message_id": mid} if mid else {})}, None
 
 
 class ProjectPilot(SeaTalkSmoke):
     def __init__(self, inbox_path, state_dir, config, codex_executable, *, sample_meetings=False,
                  client=None, model=None, workspace_reader=None, pdf_uploads=None, thread_link=None, thread_read=False,
                  thread_route=None, multi_thread=False, group_profile=None, recall=None, recall_approval=None, team_credit=None,
-                 private_intent=False):
+                 private_intent=False, private_tasks=False):
+        self.private_tasks = private_tasks
         if ((recall_approval is not None) + (team_credit is not None) != int(recall is not None)
                 or (recall and sample_meetings)):
             raise ValueError("real Recall requires one dispatch policy and no sample meetings")
@@ -105,7 +108,7 @@ class ProjectPilot(SeaTalkSmoke):
             tracker.model if not sample_meetings else None,
             projects=True, project_tracker=tracker, workspace_import=workspace, thread_sync=self.thread_sync,
             group_sync=self.group_sync, show_meeting_help=not sample_meetings,
-            intent_model=tracker.model if private_intent else None,
+            intent_model=tracker.model if private_intent else None, task_mode=private_tasks,
         )
         self.recall_poller = RecallPoller(self.workflow, receipts, recall, shop_agent_recording=True) if recall else None
 
@@ -117,6 +120,8 @@ class ProjectPilot(SeaTalkSmoke):
             activities.append("直接发 Zoom 链接，再选一个项目。我会静音代听，会后把纪要发回这里。")
         elif not self.samples:
             activities.append("发来获准代听的 Zoom 链接，我会在会后把纪要发回这里。")
+        if self.private_tasks:
+            activities = ["发送 Zoom 链接、选择项目，再到任务线程发送「/确认代听」。管理指令以 / 开头。"]
         activities.append("把项目材料或备注发给我，随时可以查进展和待办。")
         if self.pdf_uploads is not None:
             activities.append("点击私聊的文件按钮，也可以上传 PDF。")
@@ -148,18 +153,19 @@ class ProjectPilot(SeaTalkSmoke):
             return 503, {"error": "temporarily unavailable"}, False
         return 200, ACK, accepted
 
-    def receive_command(self, event_id, employee_code, content, *, sent_at=None):
+    def receive_command(self, event_id, employee_code, content, *, sent_at=None, thread_id=None):
         if employee_code != self.owner or not isinstance(content, str) or not content.strip():
             return 200, ACK, False
         if len(content) > 4096:
             return 400, {"error": "invalid private message"}, False
-        if content.strip().casefold() in waiting_room.COMMANDS and type(sent_at) is int:
+        extra = {"dm_thread": thread_id} if self.private_tasks and thread_id else {}
+        if (self.private_tasks or content.strip().casefold() in waiting_room.COMMANDS) and type(sent_at) is int:
             if 10**12 <= sent_at < 10**13:
                 sent_at //= 1000
-            return self._queue_input(event_id, employee_code, text=content, retry_sent_at=sent_at)
-        return self._queue_input(event_id, employee_code, text=content)
+            return self._queue_input(event_id, employee_code, text=content, retry_sent_at=sent_at, **extra)
+        return self._queue_input(event_id, employee_code, text=content, **extra)
 
-    def receive_file(self, event_id, employee_code, file):
+    def receive_file(self, event_id, employee_code, file, *, thread_id=None):
         if employee_code != self.owner or self.pdf_uploads is None or not isinstance(file, dict):
             return 200, ACK, False
         name = file.get("filename")
@@ -170,7 +176,8 @@ class ProjectPilot(SeaTalkSmoke):
             or (self.pdf_uploads and name not in self.pdf_uploads)
         ):
             return 200, ACK, False
-        return self._queue_input(event_id, employee_code, text="", pdf={"filename": name, "path": path})
+        return self._queue_input(event_id, employee_code, text="", pdf={"filename": name, "path": path},
+                                 **({"dm_thread": thread_id} if self.private_tasks and thread_id else {}))
 
     def _queue_input(self, event_id, employee_code, **content):
         if not isinstance(event_id, str) or not 1 <= len(event_id) <= 128:
@@ -195,7 +202,7 @@ class ProjectPilot(SeaTalkSmoke):
             if (event["app_id"], event["employee_code"], event["workspace"]) == (
                 self.config.app_id, self.owner, self.workspace,
             ):
-                extra = {k: event[k] for k in ("pdf", "retry_sent_at") if k in event}
+                extra = {k: event[k] for k in ("pdf", "retry_sent_at", "dm_thread") if k in event}
                 self.workflow_store.accept("seatalk", {
                     "id": event["id"], "sender": self.owner, "chat": self.owner, "chat_type": "private",
                     "text": event["text"], **extra,
@@ -249,7 +256,10 @@ class ProjectPilot(SeaTalkSmoke):
         with self.workflow_store.connect(write=True) as db:
             duration = (time.monotonic_ns() - started) // 1_000_000
             db.execute("UPDATE jobs SET state='done', duration_ms=? WHERE id=?", (duration, job["id"]))
+            before = tasks.watermark(db)
             enqueue(db, f"reply:{job['job_key']}", "send", payload={"chat": self.owner, "text": text})
+            if self.private_tasks:
+                tasks.inherit(db, job, before)
         return True
 
     def _finish_thread_minutes(self, job, request, started):
@@ -281,6 +291,7 @@ class ProjectPilot(SeaTalkSmoke):
             thread_minutes.record(db, tracker, used_model, outcome, reason)
             duration = (time.monotonic_ns() - started) // 1_000_000
             db.execute("UPDATE jobs SET state='done', duration_ms=? WHERE id=?", (duration, job["id"]))
+            before = tasks.watermark(db)
             for index, text in enumerate(messages, 1):
                 payload = {"chat": self.owner, "text": text}
                 if used_model and outcome == "pass":
@@ -288,3 +299,5 @@ class ProjectPilot(SeaTalkSmoke):
                         "project_id": project_id, "thread_id": root, "binding_key": saved[0], "versions": versions,
                     }
                 enqueue(db, f"reply:{job['job_key']}:{index}", "send", payload=payload)
+            if self.private_tasks:
+                tasks.inherit(db, job, before)

@@ -140,11 +140,12 @@ class SeaTalkClient:
         self.expires_at = time.monotonic() + max(0, duration - 10)
         return token
 
-    def _send(self, employee_code: str, message: dict, token: str) -> tuple[int, dict]:
+    def _send(self, employee_code: str, message: dict, token: str, thread_id=None) -> tuple[int, dict]:
         try:
             return self.transport("/messaging/v2/single_chat", {
                 "employee_code": employee_code,
                 "message": message,
+                **({"thread_id": thread_id} if thread_id else {}),
             }, token)
         except (OSError, HTTPException) as error:
             raise SeaTalkError("send_transport_error", uncertain=True) from error
@@ -213,8 +214,8 @@ class SeaTalkClient:
                 raise SeaTalkError(f"{scope}_access_denied")
             raise SeaTalkError(f"{scope}_read_failed")
 
-    def reply(self, employee_code: str, text: str, *, card_title=None):
-        if card_title:
+    def reply(self, employee_code: str, text: str, *, card_title=None, thread_id=None):
+        if card_title and not thread_id:
             description = text.partition("\n\n")[2]
             if 0 < len(description) <= 1000:
                 card = {"tag": "interactive_message", "interactive_message": {"elements": [
@@ -222,21 +223,21 @@ class SeaTalkClient:
                     {"element_type": "description", "description": {"format": 1, "text": description}},
                 ]}}
                 try:
-                    self._deliver(employee_code, card)
-                    return
+                    return self._deliver(employee_code, card)
                 except SeaTalkError as error:
                     if error.uncertain or not str(error).startswith("send_rejected_"):
                         raise
-        self._deliver(employee_code, {"tag": "text", "text": {"format": 1, "content": text}})
+        return self._deliver(employee_code, {"tag": "text", "text": {"format": 1, "content": text}}, thread_id)
 
-    def _deliver(self, employee_code: str, message: dict):
-        status, body = self._send(employee_code, message, self._access_token())
+    def _deliver(self, employee_code: str, message: dict, thread_id=None):
+        status, body = self._send(employee_code, message, self._access_token(), thread_id)
         if status == 200 and type(body.get("code")) is int and body["code"] == 100:
-            status, body = self._send(employee_code, message, self._access_token(force=True))
+            status, body = self._send(employee_code, message, self._access_token(force=True), thread_id)
         code = body.get("code")
         if status == 200 and type(code) is int:
             if code == 0:
-                return
+                value = body.get("message_id")
+                return value if isinstance(value, str) and 0 < len(value) <= 256 else None
             raise SeaTalkError(f"send_rejected_code_{code}")
         if 400 <= status < 500:
             raise SeaTalkError(f"send_rejected_http_{status}")
@@ -332,8 +333,11 @@ class SeaTalkSmoke:
         if kind != "message_from_bot_subscriber":
             return 200, ACK, False
         message = event.get("message")
+        thread_id = message.get("thread_id") if isinstance(message, dict) else None
+        if thread_id is not None and (not isinstance(thread_id, str) or len(thread_id) > 256):
+            return 200, ACK, False
         if isinstance(message, dict) and message.get("tag") == "file":
-            return self.receive_file(envelope.get("event_id"), employee_code, message.get("file"))
+            return self.receive_file(envelope.get("event_id"), employee_code, message.get("file"), thread_id=thread_id)
         if not isinstance(message, dict) or message.get("tag") != "text":
             return 200, ACK, False
         text = message.get("text")
@@ -346,7 +350,7 @@ class SeaTalkSmoke:
         match = PING.fullmatch(content.strip()) if isinstance(content, str) else None
         if not match:
             sent = message.get("message_sent_time", envelope.get("timestamp"))
-            return self.receive_command(envelope.get("event_id"), employee_code, content, sent_at=sent)
+            return self.receive_command(envelope.get("event_id"), employee_code, content, sent_at=sent, thread_id=thread_id)
         event_id = envelope.get("event_id")
         if not isinstance(event_id, str) or not 1 <= len(event_id) <= 128:
             return 400, {"error": "missing event ID"}, False
@@ -361,13 +365,13 @@ class SeaTalkSmoke:
             return 409, {"error": "conflicting event ID"}, False
         return 200, ACK, accepted
 
-    def receive_command(self, event_id, employee_code, content, *, sent_at=None):
+    def receive_command(self, event_id, employee_code, content, *, sent_at=None, thread_id=None):
         return 200, ACK, False
 
     def receive_group_event(self, kind, timestamp, event):
         return None
 
-    def receive_file(self, event_id, employee_code, file):
+    def receive_file(self, event_id, employee_code, file, *, thread_id=None):
         return 200, ACK, False
 
     def receive_enter(self, event_id, employee_code):

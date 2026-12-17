@@ -46,8 +46,9 @@ class RecallServices:
             if kind == "send":
                 if payload["chat"] != self.owner:
                     raise ProviderFailure("recipient_binding_changed")
-                self.seatalk.reply(self.owner, payload["text"], card_title=payload.get("card_title"))
-                return {"accepted": True}, None
+                options = {"thread_id": payload["dm_thread"]} if payload.get("dm_thread") else {}
+                mid = self.seatalk.reply(self.owner, payload["text"], card_title=payload.get("card_title"), **options)
+                return {"accepted": True, **({"message_id": mid} if mid else {})}, None
             if kind == "dispatch":
                 token_url = None
                 if self.zoom_recording is not None:
@@ -57,8 +58,8 @@ class RecallServices:
                         problem = "zoom_recording_not_authorized" if error.unauthorized else "zoom_recording_unavailable"
                         return {"problem": problem}, None
                 limits = {}
-                if self.bot_name:
-                    limits["bot_name"] = self.bot_name
+                if name := payload.get("bot_name") or self.bot_name:
+                    limits["bot_name"] = name
                 if self.team_credit:
                     seconds, problem = self.team_credit.quote(payload["zoom_url"], reserve_id=payload["team_dispatch"])
                     if problem:

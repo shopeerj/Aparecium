@@ -281,7 +281,7 @@ def _mark(item, text):
     return f"【{labels}】{text}"
 
 
-def _brief(note, title, ended_at):
+def _brief(note, title, ended_at, retry):
     header = [title]
     archive = note.get("archive")
     if archive:
@@ -295,7 +295,7 @@ def _brief(note, title, ended_at):
     elif note.get("limited_recording"):
         header.append("仅整理已录制片段。")
     if note["quality"] != "reviewed":
-        header.append("**待复核**　请结合原话核对，或发送「重试纪要」。")
+        header.append(f"**待复核**　请结合原话核对，或发送「{retry}」。")
     if archive and not archive["indexed"]:
         header.append("原文已保存，项目进展暂未更新。")
     sections = [("背景", ("context",)), ("关键结论", ("decision",)), ("待确认", ("question",)),
@@ -335,17 +335,18 @@ def _brief(note, title, ended_at):
     return "\n\n".join(part for part in [title, "\n".join(header[1:]), *blocks] if part)
 
 
-def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -> list[str]:
+def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None, task_mode=False) -> list[str]:
+    retry = "/重试纪要" if task_mode else "重试纪要"
     early = note.get("early_exit")
     scope = "**覆盖范围**　仅整理代听期间的发言，未覆盖后续讨论。" if early else ""
     if note["quality"] == "needs_review" and not note["items"]:
         return ["**会议纪要待复核**\n\n" + (scope + "\n\n" if early else "") +
                 "本场转录已保存，纪要暂时未通过核对。\n\n"
-                "发送「重试纪要」，我会用本场转录重新整理。"]
+                f"发送「{retry}」，我会用本场转录重新整理。"]
     topic = detail_text(note.get("title", "")).removesuffix("会议纪要").strip(" ｜|-—")
     title = f"**{topic}｜会议纪要**" if topic else "**Zoom 会议纪要**"
     if note.get("format") == "brief":
-        brief = _brief(note, title, ended_at)
+        brief = _brief(note, title, ended_at, retry)
         if len(brief) <= min(target_chars, 1000):
             return [brief]
     lines = [title, ""]
@@ -367,7 +368,7 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     )
     lines.append("可识别发言者 " + ("、".join(speakers) or "待确认"))
     if note["quality"] == "needs_review":
-        lines.extend(("", "**待复核**　部分内容仍需结合原话核对。发送「重试纪要」可重新整理。"))
+        lines.extend(("", f"**待复核**　部分内容仍需结合原话核对。发送「{retry}」可重新整理。"))
     blocks = []
     for index, (heading, kinds) in enumerate(_DISPLAY_SECTIONS, 1):
         group = []

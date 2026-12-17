@@ -101,6 +101,16 @@ class MeetingBriefTests(unittest.TestCase):
         self.assertTrue(brief_issues({"items": note["items"] * 4}))
         self.assertTrue(brief_issues({"items": [{"text": "长" * 321}]}))
 
+    def test_retry_hint_matches_mode_without_rewriting_notes(self):
+        for layout in ("brief", "full", "empty"):
+            note = dict(format=layout, quality="needs_review", title="试点",
+                        items=[] if layout == "empty" else [dict(kind="decision", text="保留「重试纪要」原话")])
+            task = "\n".join(pages(note, task_mode=True))
+            self.assertIn("「/重试纪要」", task)
+            self.assertNotIn("「/重试纪要」", "\n".join(pages(note)))
+            if note["items"]:
+                self.assertIn("保留「重试纪要」原话", task)
+
     def test_a_brief_requires_real_supplementary_quotes(self):
         segments = [{"id": "T0001", "text": "周五验收。"}, {"id": "T0002", "text": "只开 放试点组。"}]
         raw = dict(kind="decision", text="周五仅验收试点组", quote="周五验收", segment_id="T0001",

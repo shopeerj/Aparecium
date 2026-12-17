@@ -128,7 +128,8 @@ def intercept(workflow, db, job, event):
             english = not re.search(r"[\u3400-\u9fff]", content)
             answer = None
             if re.search(r"代听|参会|\bjoin\b", text, re.I) and "meeting" in workflow.guidance.tips:
-                answer = invitations.prompt(db, workflow.binding, event, project, content, english)
+                answer = invitations.prompt(db, workflow.binding, event, project, content, english,
+                                        task=(workflow, job) if workflow.task_mode else None)
             workflow._reply(db, job, event, answer or _guide_meeting(english))
             return True
     elif not workflow.intent_model or text in workflow.binding.zoom_urls:
@@ -237,6 +238,9 @@ def process(workflow):
         if not db.execute("UPDATE jobs SET state='done',duration_ms=? WHERE id=? AND state='queued'",
                           (duration, job["id"])).rowcount:
             return True
+        if workflow.task_mode:
+            from . import private_tasks
+            before = private_tasks.watermark(db)
         if _snapshot(workflow, db, event)[1] != signature:
             reason, result = "context_changed", None
         if time.time() >= payload["deadline"]:
@@ -258,13 +262,15 @@ def process(workflow):
                 locale = language(db, event)
             elif result["intent"] != "material":
                 _remember_language(db, event, locale)
-            answer = _respond(workflow, db, event, result, locale, project, content, context)
+            answer = _respond(workflow, db, event, result, locale, project, content, context, job=job)
         if answer:
             workflow._reply(db, job, event, answer)
+        if workflow.task_mode:
+            private_tasks.inherit(db, job, before)
     return True
 
 
-def _respond(workflow, db, event, result, locale, project, content, context):
+def _respond(workflow, db, event, result, locale, project, content, context, *, job=None):
     intent, purpose = result["intent"], result["purpose"]
     en = locale == "en"
     tips = workflow.guidance.tips
@@ -273,7 +279,8 @@ def _respond(workflow, db, event, result, locale, project, content, context):
         if "meeting" not in tips:
             return "Zoom is unavailable in this chat." if en else "当前私聊尚未启用 Zoom 代听。"
         if intent == "join" and purpose == "request" and not (context and context["pending_id"]):
-            prompt = invitations.prompt(db, workflow.binding, event, project, content, en)
+            prompt = invitations.prompt(db, workflow.binding, event, project, content, en,
+                                        task=(workflow, job) if workflow.task_mode else None)
             if prompt:
                 return prompt
         if intent != "query" or not project:
@@ -349,6 +356,11 @@ def _english_tips(workflow, *, overview=False):
                           "Use “线程状态” to list threads, “Atlas: 线程纪要 2” for a summary, "
                           "and “暂停线程同步 2”, “继续线程同步 2” or “解绑线程 2” to manage one thread. "
                           "Summaries cover new text replies received after syncing starts, excluding binding commands.")
+    if workflow.task_mode:
+        from .private_tasks import instructions
+        tips = {key: instructions(value) for key, value in tips.items()}
+        tips["meeting"] = ("Send a Zoom link, select a project and reply /confirm in the task thread. "
+                           "The host must admit me and allow recording.")
     if overview:
         # Keep literal command names in the full guide.
         tips.update({

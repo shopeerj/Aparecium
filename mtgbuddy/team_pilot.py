@@ -161,6 +161,7 @@ class TeamPilot(SeaTalkSmoke):
         self.state_dir = state_dir
         self.codex_executable = codex_executable
         self.member_model = model
+        self.private_tasks = owner_options.get("private_tasks", False)
         self.private_intent = owner_options.get("private_intent", False)
         self.multi_thread = owner_options.get("multi_thread", False)
         self.member_pdf_uploads = owner_options.get("pdf_uploads")
@@ -202,7 +203,8 @@ class TeamPilot(SeaTalkSmoke):
             db.execute("INSERT OR IGNORE INTO seatalk_owner VALUES (?, ?)", (self.config.app_id, employee))
         return ProjectPilot(inbox, directory, member_config, self.codex_executable, client=self.client,
                             model=self.member_model, pdf_uploads=self.member_pdf_uploads,
-                            private_intent=self.private_intent, multi_thread=self.multi_thread,
+                            private_intent=self.private_intent, private_tasks=self.private_tasks,
+                            multi_thread=self.multi_thread,
                             recall=self.team_recall if self.team_credit else recall,
                             recall_approval=recall_approval, team_credit=self.team_credit)
 
@@ -251,13 +253,15 @@ class TeamPilot(SeaTalkSmoke):
         pilot = self.pilots.get(employee_code)
         return pilot.receive_enter(event_id, employee_code) if pilot else (200, ACK, False)
 
-    def receive_command(self, event_id, employee_code, content, *, sent_at=None):
+    def receive_command(self, event_id, employee_code, content, *, sent_at=None, thread_id=None):
         pilot = self.pilots.get(employee_code)
-        return pilot.receive_command(event_id, employee_code, content, sent_at=sent_at) if pilot else (200, ACK, False)
+        if not pilot:
+            return 200, ACK, False
+        return pilot.receive_command(event_id, employee_code, content, sent_at=sent_at, thread_id=thread_id)
 
-    def receive_file(self, event_id, employee_code, file):
+    def receive_file(self, event_id, employee_code, file, *, thread_id=None):
         pilot = self.pilots.get(employee_code)
-        return pilot.receive_file(event_id, employee_code, file) if pilot else (200, ACK, False)
+        return pilot.receive_file(event_id, employee_code, file, thread_id=thread_id) if pilot else (200, ACK, False)
 
     def receive_group_event(self, kind, timestamp, event):
         if not self.multi_thread:

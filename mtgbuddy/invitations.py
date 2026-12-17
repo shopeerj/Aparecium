@@ -188,13 +188,18 @@ def policy(binding):
     return "registered"
 
 
-def prompt(db, binding, event, project, text, english):
+def prompt(db, binding, event, project, text, english, *, task=None):
     # Require exactly one locally verified resource and an explicit project.
     urls = re.findall(r"https?://\S+", text, re.I)
     url = link(urls[0]) if len(urls) == 1 else None
     if (not project or not url or _NUMBER_LABEL.search(text) or NEGATIVE.search(event["text"].replace(url, ""))
             or "\n" in event["text"] or "\r" in event["text"]):
         return None
+    if task:
+        from . import private_tasks
+        workflow, job = task
+        url, error = workflow._meeting_target(db, url)
+        return error or private_tasks.propose(workflow, db, job, event, project, url, english)
     label = detail_text(project["name"])
     tail = urlsplit(url).path.rstrip("/").split("/")[-1][-4:]
     phrase = ("Confirm join " if english else "确认代听 ") + project["name"] + " " + tail

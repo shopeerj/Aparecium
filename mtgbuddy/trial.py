@@ -155,7 +155,7 @@ class LiveTrial(SeaTalkSmoke):
                 raise ValueError("reissue requires the identified draft flagged for review and its final transcript")
             self.workflow.reissue_notes(db, meeting)
 
-    def receive_command(self, event_id, employee_code, content, *, sent_at=None):
+    def receive_command(self, event_id, employee_code, content, *, sent_at=None, thread_id=None):
         if employee_code != self.owner or not isinstance(content, str):
             return 200, ACK, False
         command = content.strip()
