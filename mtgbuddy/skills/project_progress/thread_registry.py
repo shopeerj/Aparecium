@@ -19,9 +19,9 @@ _GUIDE = (
     "同步 SeaTalk 线程",
     "① 私聊「项目名：绑定 根消息链接」或「绑定 根消息链接」。\n"
     "② 在线程发「@Aparecium 绑定」，已发过可跳过。\n"
-    "③ 私聊查「线程状态」，核对后按提示发「确认」或「确认绑定 2」。\n"
-    "- 「Atlas：线程纪要 2」只看同步后的回复。\n"
-    "- 「暂停线程同步 2」「继续线程同步 2」「解绑线程 2」",
+    "③ 私聊查「线程状态」，按提示确认。\n"
+    "- 「Atlas：线程列表」看链接，「Atlas：线程纪要」看讨论。多条时再按项目内序号选择。\n"
+    "- 「Atlas：暂停线程同步」「Atlas：继续线程同步」「Atlas：解绑线程」",
 )
 
 
@@ -82,9 +82,10 @@ class ThreadRegistry:
 
     def _rows(self, db, project=None):
         return db.execute(
-            """SELECT b.*,p.name FROM project_thread_binding b
+            """SELECT b.*,p.name,n.local_number FROM project_thread_binding b
+               JOIN project_thread_number n USING(owner,project_id,binding_key)
                JOIN projects p ON p.id=b.project_id AND p.owner=b.owner
-               WHERE b.owner=? AND (? IS NULL OR b.project_id=?) ORDER BY b.slot""",
+               WHERE b.owner=? AND (? IS NULL OR b.project_id=?) ORDER BY p.name_key,n.local_number""",
             (self.owner, project, project),
         ).fetchall()
 
@@ -92,14 +93,29 @@ class ThreadRegistry:
         if not rows:
             return "没有匹配的线程。发「线程状态」查看已有绑定，或发「绑定 根消息链接」新增。"
         lines = [heading]
+        groups = {}
         for row in rows:
-            label = f"{row['slot']}. {detail_text(row['name'])} · {_STATE[row['state']]}"
-            if row["mention_only"]:
-                label += " · 在线程内绑定"
-            else:
-                label += "\n" + _link(row["thread_id"])
-            lines.append(label)
+            groups.setdefault(row["project_id"], []).append(row)
+        for group in groups.values():
+            name = detail_text(group[0]["name"])
+            lines.append(f"**{name}** · {len(group)} 条")
+            for row in group:
+                prefix = f"{row['local_number']}. " if len(group) > 1 else ""
+                link = ("在线程内绑定，未提供根消息分享链接。" if row["mention_only"]
+                        else _link(row["thread_id"]))
+                lines.append(prefix + _STATE[row["state"]] + "\n" + link)
         return "\n\n".join(lines)
+
+    def directory(self, db, project=None):
+        rows = self._rows(db, project["id"] if project else None)
+        if project and not rows:
+            return f"「{detail_text(project['name'])}」还没有登记线程。可发送「/项目名：绑定 根消息链接」。"
+        result = self._list(rows, "**SeaTalk 线程列表**")
+        if rows and project:
+            name = detail_text(project["name"])
+            example = f" {rows[0]['local_number']}" if len(rows) > 1 else ""
+            result += f"\n\n查看讨论「{name}：线程纪要{example}」"
+        return result
 
     def command(self, db, command, event_id, project=None):
         if self.is_binding(command):
@@ -115,9 +131,17 @@ class ThreadRegistry:
             return None
         rows = self._rows(db, project["id"] if project else None)
         action, selector = (control[1], control[2]) if control else ("线程纪要", minutes[1])
+        if action == "线程列表":
+            return self.directory(db, project)
+        multiple = len(rows) > 1
         if selector:
             if re.fullmatch(r"[0-9]{1,12}", selector):
-                rows = [r for r in rows if r["slot"] == int(selector)]
+                if not project and len({r["project_id"] for r in rows}) > 1:
+                    return "序号只在项目内有效。请带上项目名，例如「/Atlas：" + action + " 1」。"
+                if minutes and project and len(rows) == 1 and rows[0]["local_number"] != int(selector):
+                    return (f"没有匹配的序号。这个项目只有一条线程，"
+                            f"请直接发送「{detail_text(project['name'])}：线程纪要」。")
+                rows = [r for r in rows if r["local_number"] == int(selector)]
             else:
                 try:
                     root = thread_root(selector)
@@ -129,7 +153,12 @@ class ThreadRegistry:
                                                   slots={r["slot"] for r in rows}, listed=True)
             return self._list(rows, "**线程状态**") + ("\n\n" + question if question else "")
         if len(rows) != 1:
-            return self._list(rows, f"请选择一条线程，在「{action}」后加空格和下方序号。")
+            if not rows:
+                return self._list([], "")
+            name = detail_text(rows[0]["name"])
+            command = ("" if minutes else "/") + name + "：" + action
+            example = f" {rows[0]['local_number']}" if rows[0]["project_id"] == rows[1]["project_id"] else ""
+            return self._list(rows, f"请选择一条线程，例如「{command}{example}」。")
         row = rows[0]
         if minutes:
             if not project or row["state"] == "pending":
@@ -140,12 +169,12 @@ class ThreadRegistry:
                    AND instr(source_key, ?)=1 LIMIT 1""", (project["id"], _source_prefix(row)),
             ).fetchone():
                 thread_minutes.record(db, None, False, "pass", "thread_has_no_messages")
-                return thread_minutes.empty_reply(row["name"], row["since"], row["state"], row["slot"])
+                return thread_minutes.empty_reply(row["name"], row["since"], row["state"], row["local_number"] if multiple else None)
             enqueue(db, f"thread-minutes:{event_id}", "project_thread_minutes", payload={
                 "chat": self.owner, "project_id": project["id"], "thread_id": row["thread_id"],
                 "binding_key": row["binding_key"],
             })
-            return f"正在整理「{detail_text(row['name'])}」第 {row['slot']} 条线程的讨论。"
+            return f"正在整理「{detail_text(row['name'])}」的线程讨论。"
         return self._sync(row["thread_id"], row).command(db, action, event_id, project)
 
     def refresh(self, store, payload):
@@ -221,7 +250,7 @@ class ThreadRegistry:
             if proof:
                 enqueue(db, f"thread-conflict:{mid}", "send", payload={
                     "chat": self.owner,
-                    "text": f"这条讨论已绑定。发「线程状态 {row['slot']}」核对归属。其他线程的绑定保持不变。",
+                    "text": "这条讨论已绑定。发「/线程状态」核对归属。其他线程的绑定保持不变。",
                 })
                 return True
             if row["thread_id"] == self.thread_id:

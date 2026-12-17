@@ -211,6 +211,19 @@ def prepare(workflow, db, job, event, shortcuts):
         task = row[0]
     if task:
         db.execute("INSERT INTO dm_jobs VALUES(?,?)", (job["id"], task))
+    # Listing is read-only even with a pending material or Zoom confirmation.
+    directory = re.fullmatch(r"/线程列表(?:\s+(.+))?", text)
+    if not event.get("pdf") and (directory or projects._THREAD_LIST.fullmatch(content)):
+        target = directory[1] if directory else scope
+        if not task:
+            _new_task(db, job, owner, chat, "线程列表")
+        if not workflow.thread_sync or not workflow.thread_sync.multi:
+            return reply("当前未开启多线程列表。")
+        matches = projects._matches(choices, target) if target else []
+        if target and len(matches) != 1:
+            return reply("请用完整项目名查询，例如「Atlas：线程列表」。发「/我的项目」查看项目名称。")
+        result = workflow.thread_sync.directory(db, matches[0] if matches else None)
+        return reply(result)
     if read:
         section, locale, selector = read
         matches = projects._matches(choices, selector) if selector else []
@@ -287,8 +300,11 @@ def guide(workflow, english=False):
         if workflow.guidance.tips.get("pdf"):
             lines.append("Attach a PDF here and choose its project.")
         if workflow.thread_sync:
-            lines.append("**Threads**\nSend “/Atlas: 绑定 root-link”. Mention @Aparecium 绑定 there once. "
-                         "Check /线程状态. Ask “Atlas: 线程纪要” for a summary.")
+            if not workflow.thread_sync.multi:
+                lines.append("**Threads**\nUse /线程状态 to check the configured thread. Ask “Atlas: 线程纪要” for a summary.")
+            else:
+                lines.append("**Threads**\nSend “/Atlas: 绑定 root-link”. Mention @Aparecium 绑定 there once. "
+                         "Check /线程状态. Ask “Atlas: 线程列表” for links or “Atlas: 线程纪要” for a summary. Choose only if prompted.")
     else:
         lines = ["**Aparecium 使用指南**",
                  "**先从这里开始**\n主窗口发起任务 → 打开标题卡 → 在线程里继续。管理指令加 /，材料和问题直接发。\n"
@@ -305,10 +321,15 @@ def guide(workflow, english=False):
             lines[-1] += "\n- 上传 PDF　文件按钮 → 选 PDF → 选项目。同名重传更新。"
         lines.append("03　**查进展和原话**\n看结论、分歧和下一步「Atlas：最新进展？」\n查待办「Atlas：有哪些待办？」\n核对出处「Atlas：查看原文 关键词」")
         if workflow.thread_sync:
-            lines.append("04　**同步讨论**\n① 私聊发「/Atlas：绑定 线程链接」。\n"
+            if not workflow.thread_sync.multi:
+                lines.append("04　**同步讨论**\n用「/线程状态」查看指定线程。发「Atlas：线程纪要」看摘要。")
+            else:
+                lines.append("04　**同步讨论**\n① 私聊发「/Atlas：绑定 线程链接」。\n"
                          "② 在目标线程发「@Aparecium 绑定」，已发过可跳过。\n"
-                         "③ 私聊查「/线程状态」，核对后按提示发「/确认」或「/确认绑定 2」。\n"
-                         "- 看摘要「Atlas：线程纪要 2」\n- 管理「/暂停线程同步 2」「/继续线程同步 2」「/解绑线程 2」")
+                         "③ 在私聊发「/线程状态」，核对链接后按提示确认。\n"
+                         "- 看链接「Atlas：线程列表」 · 看摘要「Atlas：线程纪要」\n"
+                         "- 同一项目有多条时，再按提示选一条。\n"
+                         "- 管理「/Atlas：暂停线程同步」「/Atlas：继续线程同步」「/Atlas：解绑线程」")
     if workflow.guidance.tips.get("workspace"):
         lines.append("Send an approved document link to import or refresh it." if english else
                      "发送已获准的材料链接导入，重发同一链接可刷新。")

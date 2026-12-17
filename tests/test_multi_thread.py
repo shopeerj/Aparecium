@@ -88,9 +88,84 @@ class MultiThreadTests(unittest.TestCase):
                                        (english_guide(workflow), "Aparecium guide", "partial notes")):
             self.assertIn("停止代听", guide)
             self.assertIn(expected, guide)
-            self.assertIn("线程纪要 2", guide)
+            self.assertIn("线程列表", guide)
+            self.assertNotIn("线程纪要 2", guide)
             run.client.reply(OWNER, guide, card_title=title)
             self.assertEqual(run.formats[-1], "interactive_message")
+
+    def test_project_directory_local_selection_and_no_reuse(self):
+        run = self.runbot
+        with run.team() as port:
+            for name in ("Atlas", "Orion", "Empty"):
+                run.chat(port, "新建项目 " + name)
+            for project, root in (("Atlas", "alpha"), ("Orion", "one"), ("Atlas", "beta")):
+                run.chat(port, project + "：绑定 " + _link(root))
+                run.prove(port, root)
+                run.event(port, message("data-" + root, "样例" + root, START+2, thread=root))
+            listing = run.chat(port, "Atlas：线程列表")
+            for value in ("1. 同步中", "2. 同步中", _link("alpha"), _link("beta")):
+                self.assertIn(value, listing)
+            self.assertNotIn(_link("one"), listing)
+            self.assertNotIn(_link("alpha"), run.chat(port, "Orion：线程列表"))
+            self.assertNotRegex(run.chat(port, "Orion：线程列表"), r"\d+\. |线程纪要 \d+")
+            self.assertIn("还没有", run.chat(port, "Empty：线程列表"))
+            self.assertIn("项目", run.chat(port, "解绑线程 1"))
+            self.assertEqual(len(run.rows()), 3)
+            self.assertIn("请选择一条", run.chat(port, "Atlas：线程纪要"))
+            run.chat(port, "Atlas：线程纪要 2")
+            run.chat(port, "Orion：线程纪要")
+            self.assertEqual(run.model.inputs, [["样例beta"], ["样例one"]])
+            self.assertIn("已解除", run.chat(port, "Atlas：解绑线程 1"))
+            self.assertNotIn("2. ", run.chat(port, "Atlas：线程列表"))
+        with run.team() as port:
+            run.chat(port, "Atlas：绑定 " + _link("again"))
+            self.assertIn("没有匹配", run.chat(port, "Atlas：解绑线程 1"))
+            listing = run.chat(port, "Atlas：有哪些线程？")
+            self.assertIn("2. 同步中", listing)
+            self.assertIn("3. 待确认", listing)
+            self.assertNotIn("alpha", listing)
+            self.assertEqual(run.reads, [])
+
+    def test_upgrade_rebuilds_local_choices_and_expires_old_prompts(self):
+        run = self.runbot
+        with run.team() as port:
+            for name, link in (("Atlas", FIRST), ("Beta", SECOND)):
+                run.chat(port, "新建项目 " + name)
+                run.chat(port, name + "：绑定 " + link)
+            run.prove(port, "opaque")
+            run.chat(port, "Beta：线程状态")
+            before = run.rows()
+            with run.pilot.workflow_store.connect(write=True) as db:
+                db.execute("DROP TABLE project_thread_number")
+        with run.team() as port:
+            run.chat(port, "确认绑定 1")
+            self.assertEqual(run.rows(), before)
+            with run.pilot.workflow_store.connect() as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT local_number FROM project_thread_number")], [1, 1])
+            self.assertIn(SECOND, run.chat(port, "Beta：线程状态"))
+            self.assertIn("已绑定", run.chat(port, "确认"))
+            self.assertIn("直接发送", run.chat(port, "Beta：线程纪要 2"))
+
+    def test_no_fabricated_links_and_no_cross_project_confirmation(self):
+        run = self.runbot
+        with run.team() as port:
+            for name, link in (("Atlas", FIRST), ("Beta", SECOND)):
+                run.chat(port, "新建项目 " + name)
+                run.chat(port, name + "：绑定 " + link)
+            run.prove(port, "opaque")
+            self.assertIn("多个项目", run.outgoing[-1])
+            run.chat(port, "确认绑定 1")
+            self.assertEqual([r["state"] for r in run.rows()], ["pending", "pending"])
+            review = run.chat(port, "Beta：线程状态")
+            self.assertIn(SECOND, review)
+            self.assertNotIn(FIRST, review)
+            self.assertIn("已绑定", run.chat(port, "确认"))
+            self.assertEqual([r["state"] for r in run.rows()], ["pending", "active"])
+            run.event(port, message("new", "@Aparecium 绑定到 Beta", START, thread="hidden-root"), kind=MENTION)
+            listing = run.chat(port, "Beta：线程列表")
+            self.assertIn("未提供", listing)
+            self.assertNotIn("hidden-root", listing)
+            self.assertIn(SECOND, listing)
 
     def test_both_dm_forms_and_scoped_controls(self):
         run = self.runbot
@@ -98,7 +173,7 @@ class MultiThreadTests(unittest.TestCase):
             guide = run.chat(port, "/help")
             self.assertEqual(run.formats[-1], "interactive_message")
             self.assertIn("上传 PDF", guide)
-            for term in ("项目名：绑定", "绑定 根消息链接", "线程纪要 2", "解绑线程 2", "确认绑定 2", "再次查看完整指南"):
+            for term in ("项目名：绑定", "绑定 根消息链接", "线程纪要", "解绑线程", "线程列表", "再次查看完整指南"):
                 self.assertIn(term, guide)
             self.assertNotIn("补同步", guide)
             run.chat(port, "新建项目 Atlas")
@@ -504,10 +579,10 @@ class MultiThreadTests(unittest.TestCase):
                            (OWNER, OWNER, project, "Atlas", "fixture", "https://zoom.us/j/10000000001",
                             "确认代听 Atlas 0001", run.now+60, "registered"))
             run.prove(port, "opaque")
-            self.assertIn("确认绑定 1", run.outgoing[-1])
+            self.assertIn("回复「确认绑定」", run.outgoing[-1])
             run.chat(port, "确认")
             self.assertEqual(run.rows()[0]["state"], "pending")
-            self.assertIn("已绑定", run.chat(port, "确认绑定 1"))
+            self.assertIn("已绑定", run.chat(port, "确认绑定"))
             with run.pilot.workflow_store.connect() as db:
                 self.assertFalse(db.execute("SELECT 1 FROM meetings").fetchone())
                 self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE kind='dispatch'").fetchone())
