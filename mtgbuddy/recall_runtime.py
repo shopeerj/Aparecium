@@ -2,8 +2,12 @@
 import time
 from datetime import datetime, timezone
 
+from . import waiting_room
 from .live_receipts import ProviderFailure
-from .recall import PROCESSING_SECONDS, RecallError, bot_seconds, end_reason, provider_id, recording_seconds, transcript_segments
+from .recall import (
+    DEFAULT_BOT_NAME, PROCESSING_SECONDS, RecallError, bot_seconds, end_reason, provider_id,
+    recording_seconds, transcript_segments,
+)
 from .seatalk import SeaTalkError
 from .team_credit import BOT_RATE, TEXT_RATE, UNITS_PER_CENT
 from .webhooks import AUTO_RECORDING_CHECK_FAILED, EMPTY_TRANSCRIPT, validate_event
@@ -63,8 +67,11 @@ class RecallServices:
                 bot_id = self.recall.create(payload["zoom_url"], join_token_url=token_url, **limits,
                                             host_approval=self.host_approval,
                                             shop_agent_recording=self.shop_agent_recording)
-                return {"bot_id": bot_id}, {"billing": "awaiting_recording_duration",
-                                            "credit_limit_seconds": limits.get("credit_limit_seconds")}
+                result = {"bot_id": bot_id}
+                if self.team_credit:
+                    result["bot_name"] = limits.get("bot_name", DEFAULT_BOT_NAME)
+                return result, {"billing": "awaiting_recording_duration",
+                                "credit_limit_seconds": limits.get("credit_limit_seconds")}
             if kind == "leave":
                 self.recall.leave(payload["bot_id"])
                 return {"accepted": True}, None
@@ -212,6 +219,12 @@ class RecallPoller:
         if metering_only:
             return False
 
+        if waiting_room.eligible(self.workflow, meeting):
+            if ("in_waiting_room" in states and states <= waiting_room.WAIT_STATES
+                    and not recordings):
+                return waiting_room.observe(self.workflow, meeting, changes)
+            self.workflow.wait_snapshot = None
+
         if "fatal" in states:
             fatal_codes = {change.get("sub_code") for change in changes if change.get("code") == "fatal"}
             if "meeting_requires_sign_in" in fatal_codes:
@@ -229,8 +242,17 @@ class RecallPoller:
                 return self._emit(bot_id, "permission_denied", reason="trial_time_limit", stop_capture=True)
             if ended and not captured:
                 ended_with = {change.get("sub_code") for change in changes if change.get("code") == "call_ended"}
-                if "timeout_exceeded_waiting_room" in ended_with:
-                    reason = "waiting_room_timeout"
+                if (len(ended_with) == 1 and ended_with <= waiting_room.TIMEOUT_CODES
+                        and states <= waiting_room.WAIT_STATES | {"call_ended", "done"}
+                        and not recordings
+                        and not meeting["admitted"] and not meeting["recording_id"]):
+                    end = next(c for c in changes if c.get("code") == "call_ended")
+                    queued = self._emit(bot_id, "permission_denied", reason="waiting_room_timeout",
+                                        ended_at=end.get("created_at") or end.get("updated_at"))
+                    # A fast reply should not collide with the previous bot's own hold.
+                    if self.workflow.binding.team_credit and runtime is not None:
+                        self._finish_usage(meeting)
+                    return queued
                 elif "timeout_exceeded_in_call_not_recording" in ended_with:
                     reason = "recording_not_started_timeout"
                 else:

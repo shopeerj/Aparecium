@@ -3,6 +3,7 @@ import json
 import sqlite3
 import time
 
+from . import waiting_room
 from .codex_notes import CodexNotes
 from .live_receipts import LiveReceipts, ProviderFailure
 from .meeting import Binding, MeetingWorkflow
@@ -147,11 +148,15 @@ class ProjectPilot(SeaTalkSmoke):
             return 503, {"error": "temporarily unavailable"}, False
         return 200, ACK, accepted
 
-    def receive_command(self, event_id, employee_code, content):
+    def receive_command(self, event_id, employee_code, content, *, sent_at=None):
         if employee_code != self.owner or not isinstance(content, str) or not content.strip():
             return 200, ACK, False
         if len(content) > 4096:
             return 400, {"error": "invalid private message"}, False
+        if content.strip().casefold() in waiting_room.COMMANDS and type(sent_at) is int:
+            if 10**12 <= sent_at < 10**13:
+                sent_at //= 1000
+            return self._queue_input(event_id, employee_code, text=content, retry_sent_at=sent_at)
         return self._queue_input(event_id, employee_code, text=content)
 
     def receive_file(self, event_id, employee_code, file):
@@ -190,10 +195,10 @@ class ProjectPilot(SeaTalkSmoke):
             if (event["app_id"], event["employee_code"], event["workspace"]) == (
                 self.config.app_id, self.owner, self.workspace,
             ):
-                pdf = {"pdf": event["pdf"]} if "pdf" in event else {}
+                extra = {k: event[k] for k in ("pdf", "retry_sent_at") if k in event}
                 self.workflow_store.accept("seatalk", {
                     "id": event["id"], "sender": self.owner, "chat": self.owner, "chat_type": "private",
-                    "text": event["text"], **pdf,
+                    "text": event["text"], **extra,
                 })
                 state = "done"
             else:

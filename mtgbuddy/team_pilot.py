@@ -251,9 +251,9 @@ class TeamPilot(SeaTalkSmoke):
         pilot = self.pilots.get(employee_code)
         return pilot.receive_enter(event_id, employee_code) if pilot else (200, ACK, False)
 
-    def receive_command(self, event_id, employee_code, content):
+    def receive_command(self, event_id, employee_code, content, *, sent_at=None):
         pilot = self.pilots.get(employee_code)
-        return pilot.receive_command(event_id, employee_code, content) if pilot else (200, ACK, False)
+        return pilot.receive_command(event_id, employee_code, content, sent_at=sent_at) if pilot else (200, ACK, False)
 
     def receive_file(self, event_id, employee_code, file):
         pilot = self.pilots.get(employee_code)

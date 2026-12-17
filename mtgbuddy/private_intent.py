@@ -369,6 +369,10 @@ def english_guide(workflow):
     if "meeting" in tips:
         tips["meeting"] += (" Use “会议状态” for status, “停止代听” to leave, “查看纪要” for notes and "
                             "“重试纪要” to retry. Use “Note:” to save a link without joining.")
+        if workflow.binding.team_credit:
+            tips["meeting"] += (" I'll notify you on entering the waiting room and again after 3 minutes if still waiting."
+                                " Waiting uses team credit and lasts up to 10 minutes. Within 10 minutes of a timeout,"
+                                " send “retry join” to try the same meeting and project again.")
     if "project" in tips:
         tips["project"] += " Reply with a number or project name. Use “取消这条” to skip."
     return "**Aparecium guide**\n\n" + "\n".join("- " + t for t in tips.values()) + "\n\nType /help to see this guide again."

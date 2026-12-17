@@ -345,7 +345,8 @@ class SeaTalkSmoke:
             return 200, ACK, False
         match = PING.fullmatch(content.strip()) if isinstance(content, str) else None
         if not match:
-            return self.receive_command(envelope.get("event_id"), employee_code, content)
+            sent = message.get("message_sent_time", envelope.get("timestamp"))
+            return self.receive_command(envelope.get("event_id"), employee_code, content, sent_at=sent)
         event_id = envelope.get("event_id")
         if not isinstance(event_id, str) or not 1 <= len(event_id) <= 128:
             return 400, {"error": "missing event ID"}, False
@@ -360,7 +361,7 @@ class SeaTalkSmoke:
             return 409, {"error": "conflicting event ID"}, False
         return 200, ACK, accepted
 
-    def receive_command(self, event_id, employee_code, content):
+    def receive_command(self, event_id, employee_code, content, *, sent_at=None):
         return 200, ACK, False
 
     def receive_group_event(self, kind, timestamp, event):

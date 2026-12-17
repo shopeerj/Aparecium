@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
-from . import invitations, private_intent, team_skills
+from . import invitations, private_intent, team_skills, waiting_room
 from .private_guidance import Advice, PrivateGuidance
 from .recall import RecallApproval, RoomUnavailable, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
@@ -68,6 +68,7 @@ class MeetingWorkflow:
         self.project_research = project_research
         self.project_tracker = project_tracker
         self.intent_model = intent_model
+        self.wait_snapshot = None
         self.notes_pool = None
         self.notes_pending = None
         self.workspace_import = workspace_import
@@ -267,6 +268,9 @@ class MeetingWorkflow:
         ):
             trace(db, None, "seatalk_binding", "fail", "unbound_sender_or_chat")
             return
+        if (not event.get("pdf") and "thread_project" not in event
+                and event["text"].strip().casefold() in waiting_room.COMMANDS):
+            return waiting_room.retry(self, db, job, event)
         ticket = invitations.take_choice(db, self.binding)
         if (self.thread_sync and self.thread_sync.multi and not event.get("pdf")
                 and "thread_project" not in event and job["job_key"] == "seatalk:" + event["id"]):
@@ -546,7 +550,7 @@ class MeetingWorkflow:
                 return "这场会议需要重新登记代听授权。确认后可重新发送本场 Zoom 链接。"
         return None
 
-    def _accept_meeting(self, db, job, event, url, *, project_id=None, created_project=False):
+    def _accept_meeting(self, db, job, event, url, *, project_id=None, created_project=False, retry_until=None):
         original = url
         url, problem = self._meeting_target(db, url)
         if project_id and url:
@@ -592,7 +596,8 @@ class MeetingWorkflow:
         heading = "已收到样例会议" if self.binding.sample_capture else "已收到这场会议的邀请"
         self._reply(db, job, event, f"**{heading}**\n\n{detail}", meeting_id)
         enqueue(db, f"dispatch:{meeting_id}", "dispatch", meeting_id,
-                {"verified_request": team_dispatch_id(self._meeting(db, meeting_id))})
+                {"verified_request": team_dispatch_id(self._meeting(db, meeting_id)),
+                 **({"retry_until": retry_until} if retry_until is not None else {})})
         return True
 
     def _receipt(self, db, job, kind, payload):
@@ -626,6 +631,8 @@ class MeetingWorkflow:
                      and (not meeting["project_id"] or db.execute(
                          "SELECT 1 FROM projects WHERE id=? AND owner=?", (meeting["project_id"], self.binding.sender),
                      ).fetchone()))
+            if "retry_until" in payload:
+                valid = valid and credit and time.time() < payload["retry_until"]
             if credit:
                 valid = valid and identifier == team_dispatch_id(meeting) and meeting["project_id"]
             elif identifier or approval:
@@ -638,7 +645,12 @@ class MeetingWorkflow:
                     trace(db, meeting["id"], "dispatch", "warn", "prior_attempt_needs_reconciliation")
                     return "blocked"
                 trace(db, meeting["id"], "dispatch_approval", "fail", "approval_not_valid_at_dispatch")
-                self._close(db, meeting["id"], "dispatch_approval_expired")
+                if "retry_until" in payload:
+                    db.execute("UPDATE meeting_dispatch_approvals SET usage_complete=1 WHERE meeting_id=?",
+                               (meeting["id"],))
+                    self._close(db, meeting["id"], "retry_expired")
+                else:
+                    self._close(db, meeting["id"], "dispatch_approval_expired")
                 self._notify_recording_block(db, meeting["id"])
                 return
         result = self._receipt(db, job, "dispatch", {
@@ -669,6 +681,7 @@ class MeetingWorkflow:
             "UPDATE meetings SET closed=1, problem=? WHERE id=?",
             (reason, meeting_id),
         )
+        waiting_room.cancel_notices(db, meeting_id)
         trace(db, meeting_id, "meeting_closed", "warn", reason)
 
     def _recall_event(self, db, job, event):
@@ -682,6 +695,8 @@ class MeetingWorkflow:
             return
 
         kind = event["type"]
+        if kind in {"admitted", "recording_allowed", "call_ended"}:
+            waiting_room.cancel_notices(db, meeting_id)
         if kind == "admitted":
             db.execute("UPDATE meetings SET admitted=1 WHERE id=?", (meeting_id,))
         elif kind == "recording_requested":
@@ -732,6 +747,9 @@ class MeetingWorkflow:
                 self._notify_recording_block(db, meeting_id)
                 return
         else:
+            if (kind == "permission_denied" and event.get("reason") == "waiting_room_timeout"
+                    and waiting_room.eligible(self, meeting)):
+                waiting_room.timeout(db, meeting, event)
             self._close(db, meeting_id, event.get("reason", kind))
             if kind == "permission_denied" and event.get("stop_capture"):
                 enqueue(db, f"leave:{meeting_id}", "leave", meeting_id)
@@ -876,9 +894,10 @@ class MeetingWorkflow:
 
     def _notify_recording_block(self, db, meeting_id):
         meeting = self._meeting(db, meeting_id)
-        enqueue(db, f"recording-block:{meeting_id}", "send", meeting_id, {
-            "chat": meeting["chat"], "text": self._status(db, meeting) + "。",
-        })
+        payload = {"chat": meeting["chat"], "text": self._status(db, meeting) + "。"}
+        if self.binding.team_credit and waiting_room.offer_deadline(db, meeting):
+            payload["retry_offer"] = True
+        enqueue(db, f"recording-block:{meeting_id}", "send", meeting_id, payload)
 
     def _revise_or_publish(self, db, meeting, transcript, draft, issues):
         meeting_id = meeting["id"]
@@ -918,6 +937,19 @@ class MeetingWorkflow:
         ):
             trace(db, meeting_id, "delivery", "fail", "recipient_binding_changed")
             return "blocked"
+        if "wait_until" in payload:
+            rejected = waiting_room.notice_guard(self, meeting, job, payload)
+            if rejected:
+                return rejected
+        if payload.get("retry_offer"):
+            if db.execute("SELECT 1 FROM meetings WHERE id>?", (meeting_id,)).fetchone():
+                return "blocked"
+            if self.binding.team_credit and waiting_room.offer_deadline(db, meeting):
+                payload["text"] += ("\n\n如果会议仍在进行，请先确认主持人可以放行。超时后 10 分钟内发送「重试入会」，"
+                                    "我会沿用原会议和项目，再申请一次入会。等待期间会消耗团队额度。")
+            else:
+                payload.pop("retry_offer")
+                payload["text"] += "\n\n如需再次代听，请重新发送完整邀请链接。"
         if payload.get("pending_event") and not db.execute(
             "SELECT 1 FROM project_pending WHERE event_id=? AND owner=? AND chat=?",
             (payload["pending_event"], self.binding.sender, self.binding.chat),
@@ -961,6 +993,8 @@ class MeetingWorkflow:
             if payload.get("note_page"):
                 db.execute("UPDATE meetings SET problem='delivery_unknown' WHERE id=?", (meeting_id,))
             return "blocked"
+        if payload.get("retry_offer"):
+            db.execute("UPDATE meeting_waiting SET offered_at=? WHERE meeting_id=?", (int(time.time()), meeting_id))
         if payload.get("note_page") and (payload.get("layout_version") == 3
                                         or payload["note_page"] == payload["page_count"]):
             db.execute("UPDATE meetings SET closed=1 WHERE id=?", (meeting_id,))
@@ -1006,6 +1040,7 @@ class MeetingWorkflow:
             "recording_start_rejected": "主持人已批准，但录制未能开始，未生成纪要",
             "recording_not_started": "本场录制未能开始，未取得转录",
             "recording_not_started_timeout": "入会后等待录制开始超时，未取得转录",
+            "retry_expired": "重试已失效，请重新发送本场完整邀请链接",
             "waiting_room_timeout": "在等候室等待主持人放行超时，已退出本场代听",
             "trial_time_limit": "代听已到本次测试时限，未生成纪要",
             AUTO_RECORDING_CHECK_FAILED: "无法确认本场自动录制权限，已停止整理纪要",

@@ -20,6 +20,8 @@ HOST = "ap-northeast-1.recall.ai"
 CAPTURE_SECONDS = 600
 PROCESSING_SECONDS = 900
 HOST_APPROVAL_WAITING_ROOM_SECONDS = 60
+TEAM_WAIT_SECONDS = 600
+DEFAULT_BOT_NAME = "Aparecium · Meeting notes"
 HOST_APPROVAL_WAIT_SECONDS = 45
 MAX_HOST_APPROVAL_WAIT_SECONDS = 120
 HOST_APPROVAL_CAPTURE_SECONDS = 60
@@ -211,7 +213,7 @@ class RecallClient:
             del recording_config["start_recording_on"]
         payload = {
             "meeting_url": zoom_url(url),
-            "bot_name": bot_name or "Aparecium · Meeting notes",
+            "bot_name": bot_name or DEFAULT_BOT_NAME,
             "automatic_leave": {
                 "waiting_room_timeout": HOST_APPROVAL_WAITING_ROOM_SECONDS if bounded else 120,
                 "in_call_not_recording_timeout": self.approval_wait_seconds if bounded else 120,
@@ -227,6 +229,7 @@ class RecallClient:
                 raise ValueError("invalid team recording limit")
             payload["automatic_leave"]["in_call_recording_timeout"] = min(
                 credit_limit_seconds, self.recording_limit_seconds or credit_limit_seconds)
+            payload["automatic_leave"]["waiting_room_timeout"] = TEAM_WAIT_SECONDS
             payload["automatic_leave"]["noone_joined_timeout"] = HOST_APPROVAL_WAITING_ROOM_SECONDS
         if join_token_url is not None:
             payload["zoom"] = {"join_token_url": join_token_url}

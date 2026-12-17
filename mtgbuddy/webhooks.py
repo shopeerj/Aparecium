@@ -77,6 +77,8 @@ def validate_event(source: str, event: dict) -> dict:
     if kind == "permission_denied" and isinstance(event.get("reason"), str) and event["reason"] in RECORDING_FAILURES:
         result["reason"] = event["reason"]
         result["stop_capture"] = event.get("stop_capture") is True
+        if result["reason"] == "waiting_room_timeout":
+            _event_time(event, "ended_at", result)
     if kind == "transcript_failed" and event.get("reason") == EMPTY_TRANSCRIPT:
         result["reason"] = EMPTY_TRANSCRIPT
     if kind == "transcript_ready":
