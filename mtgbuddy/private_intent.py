@@ -367,14 +367,19 @@ def _english_tips(workflow, *, overview=False):
 def english_guide(workflow):
     tips = _english_tips(workflow)
     if "meeting" in tips:
-        tips["meeting"] += (" Use “会议状态” for status, “停止代听” to leave, “查看纪要” for notes and "
-                            "“重试纪要” to retry. Use “Note:” to save a link without joining.")
         if workflow.binding.team_credit:
-            tips["meeting"] += (" I'll notify you on entering the waiting room and again after 3 minutes if still waiting."
-                                " Waiting uses team credit and lasts up to 10 minutes. Within 10 minutes of a timeout,"
-                                " send “retry join” to try the same meeting and project again.")
+            tips["meeting"] = ("Send a Zoom link or “Meeting ID: digits”, then pick a project. The host admits me "
+                               "and allows recording. Waiting uses credit (10 min max). Alerts on entry and at 3 min. "
+                               "Send “retry join” within 10 min of timeout to reuse the meeting and project.")
+        tips["meeting"] += (" “会议状态” checks status. “停止代听” leaves early and sends partial notes if transcribed. "
+                            "“查看纪要” shows notes. “重试纪要” retries notes.")
     if "project" in tips:
-        tips["project"] += " Reply with a number or project name. Use “取消这条” to skip."
+        tips["project"] = "“新建项目 Atlas” creates a project. “Atlas: Note: update” saves a note. “取消这条” skips."
+    if "thread" in tips and workflow.thread_sync.multi:
+        tips["thread"] = ("Send “Atlas: 绑定 root-link” or “绑定 root-link” and pick a project. Mention “@Aparecium 绑定” "
+                          "in the thread. Check the link in private and reply “确认” or “确认绑定 2” if prompted. "
+                          "“线程状态” lists threads. “Atlas: 线程纪要 2” covers new replies. "
+                          "Manage with “暂停线程同步 2”, “继续线程同步 2” or “解绑线程 2”.")
     return "**Aparecium guide**\n\n" + "\n".join("- " + t for t in tips.values()) + "\n\nType /help to see this guide again."
 
 

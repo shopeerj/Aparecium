@@ -195,6 +195,7 @@ CREATE TABLE IF NOT EXISTS meetings (
     end_reason TEXT,
     ended_at TEXT,
     limited_recording INTEGER NOT NULL DEFAULT 0,
+    leave_requested INTEGER NOT NULL DEFAULT 0,
     project_id TEXT REFERENCES projects(id),
     authorized INTEGER NOT NULL DEFAULT 0,
     attempt INTEGER NOT NULL DEFAULT 1,
@@ -266,6 +267,8 @@ class Store:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(meetings)")}
             if "ended_at" not in columns:
                 db.execute("ALTER TABLE meetings ADD COLUMN ended_at TEXT")
+            if "leave_requested" not in columns:
+                db.execute("ALTER TABLE meetings ADD COLUMN leave_requested INTEGER NOT NULL DEFAULT 0")
             if "limited_recording" not in columns:
                 db.execute("ALTER TABLE meetings ADD COLUMN limited_recording INTEGER NOT NULL DEFAULT 0")
             if "project_id" not in columns:

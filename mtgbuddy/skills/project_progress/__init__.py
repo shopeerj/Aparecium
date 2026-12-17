@@ -28,7 +28,7 @@ def intake_guide(*, pdf, workspace, samples):
         "- **加材料**　发「项目名：备注」，或直接发材料再选项目（编号、全名或唯一关键词）。",
     ]
     if pdf:
-        steps.append("- **上传 PDF**　用私聊的文件按钮选 PDF，再选项目。同项目上传同名文件可更新。")
+        steps.append("- **上传 PDF**　选文件再选项目。同项目同名文件可更新。")
     if workspace:
         steps.append("- **导入链接**　发「项目名：链接」，可读取获准的 Google Docs、指定 Sheets 页签或 Drive 文字 PDF。"
                      "再发同一链接可刷新。")
@@ -36,7 +36,7 @@ def intake_guide(*, pdf, workspace, samples):
         steps.append("- **查旧版**　发「项目名：查看历史原文 关键词」。")
     if samples:
         steps.append("- **导入样例纪要**　发「样例会议一」或「样例会议二」，再选项目。")
-    steps.append("- **跳过消息**　选项目时，发「取消这条」可跳过当前消息。")
+    steps.append("- **跳过消息**　选项目时发「取消这条」。")
     steps.append("- **连续录入**　发「接下来发的都归 项目名」，发「结束录入」退出。")
     return "项目与材料", "\n".join(steps)
 

@@ -216,9 +216,15 @@ class MeetingWorkflow:
             db.execute("UPDATE jobs SET payload=? WHERE job_key=? AND state IN ('queued','paused')",
                        (encode(payload), key))
 
+    @staticmethod
+    def _can_summarize(meeting):
+        return meeting["end_reason"] == "host_ended" or (
+            meeting["end_reason"] == "user_left" and meeting["leave_requested"] and meeting["limited_recording"]
+        )
+
     def _advance(self, db, meeting_id):
         meeting = self._meeting(db, meeting_id)
-        if meeting["closed"] or meeting["end_reason"] != "host_ended":
+        if meeting["closed"] or not self._can_summarize(meeting):
             return
         if not meeting["admitted"] or not self._transcript(db, meeting):
             return
@@ -398,8 +404,16 @@ class MeetingWorkflow:
                 trace(db, meeting_id, "note_authorization", "pass", "per_meeting_grant")
                 text = "已允许生成这场会议的纪要。"
         else:
-            if meeting["closed"] or meeting["end_reason"] == "host_ended":
+            if meeting["closed"] or meeting["end_reason"]:
                 text = "当前没有正在代听的会议。"
+            elif meeting["leave_requested"]:
+                text = self._status(db, meeting) + "。"
+            elif meeting["bot_id"] and self.binding.automatic_note_delivery and not self.binding.sample_capture:
+                db.execute("UPDATE meetings SET leave_requested=1 WHERE id=?", (meeting_id,))
+                waiting_room.cancel_notices(db, meeting_id)
+                enqueue(db, f"leave:{meeting_id}", "leave", meeting_id)
+                trace(db, meeting_id, "leave", "pass", "private_leave_requested", cost=0)
+                return
             else:
                 self._close(db, meeting_id, "user_left")
                 if meeting["bot_id"]:
@@ -671,9 +685,24 @@ class MeetingWorkflow:
 
     def _leave(self, db, job, payload):
         meeting = self._meeting(db, job["meeting_id"])
-        if self._receipt(db, job, "leave", {"bot_id": meeting["bot_id"]}) is None:
+        mid = meeting["id"]
+        if (meeting["sender"], meeting["chat"]) != (self.binding.sender, self.binding.chat):
+            trace(db, mid, "leave", "fail", "recipient_binding_changed")
             return "blocked"
-        trace(db, meeting["id"], "leave", "pass", "bot_left")
+        if meeting["leave_requested"] and meeting["end_reason"]:
+            return
+        if self._receipt(db, job, "leave", {"bot_id": meeting["bot_id"]}) is None:
+            trace(db, mid, "leave", "warn", "leave_not_confirmed")
+            if meeting["leave_requested"]:
+                enqueue(db, f"leave-warning:{mid}", "send", mid, {
+                    "chat": meeting["chat"], "text": "暂未确认退出，代听可能仍在继续。请主持人在 Zoom 中核对 Bot 是否还在会中。",
+                })
+            return "blocked"
+        trace(db, mid, "leave", "pass", "leave_request_accepted")
+        if meeting["leave_requested"] and not meeting["closed"]:
+            enqueue(db, f"leave-accepted:{mid}", "send", mid, {
+                "chat": meeting["chat"], "text": "已请求退出会议。退出后，如有可用发言，我会把截至退出时的纪要发回这里。",
+            })
 
     @staticmethod
     def _close(db, meeting_id, reason):
@@ -700,7 +729,7 @@ class MeetingWorkflow:
         if kind == "admitted":
             db.execute("UPDATE meetings SET admitted=1 WHERE id=?", (meeting_id,))
         elif kind == "recording_requested":
-            if self.binding.host_approval:
+            if self.binding.host_approval and not meeting["leave_requested"]:
                 enqueue(db, f"recording-requested:{meeting_id}", "send", meeting_id, {
                     "chat": meeting["chat"], "text": "已入会并向主持人申请录制。请主持人在 Zoom 中选择「允许」。",
                 })
@@ -711,7 +740,8 @@ class MeetingWorkflow:
                 return
             db.execute("UPDATE meetings SET recording_id=? WHERE id=?", (recording_id, meeting_id))
             host_trial = self.binding.host_approval or self.binding.shop_agent_recording
-            if host_trial and not meeting["recording_id"] and not meeting["end_reason"]:
+            if (host_trial and not meeting["recording_id"] and not meeting["end_reason"]
+                    and not meeting["leave_requested"]):
                 enqueue(db, f"recording-started:{meeting_id}", "send", meeting_id, {
                     "chat": meeting["chat"], "text": "已开始录制，正在静音代听。",
                 })
@@ -730,9 +760,15 @@ class MeetingWorkflow:
                 return
             db.execute("UPDATE meetings SET end_reason=?, ended_at=COALESCE(ended_at, ?) WHERE id=?",
                        (reason, event.get("ended_at"), meeting_id))
-            if reason != "host_ended":
+            if reason == "user_left" and meeting["leave_requested"] and db.execute(
+                "SELECT 1 FROM jobs WHERE job_key=? AND kind='leave' AND state IN ('done','blocked')",
+                (f"leave:{meeting_id}",),
+            ).fetchone():
+                db.execute("UPDATE meetings SET limited_recording=1 WHERE id=?", (meeting_id,))
+                trace(db, meeting_id, "leave", "pass", "confirmed_early_exit", cost=0)
+            elif reason != "host_ended":
                 self._close(db, meeting_id, reason)
-                if reason == "recording_limit_reached":
+                if reason == "recording_limit_reached" or meeting["leave_requested"]:
                     self._notify_recording_block(db, meeting_id)
                 return
         elif kind == "transcript_ready":
@@ -754,7 +790,7 @@ class MeetingWorkflow:
             if kind == "permission_denied" and event.get("stop_capture"):
                 enqueue(db, f"leave:{meeting_id}", "leave", meeting_id)
             trial_mode = self.binding.automatic_recording or self.binding.host_approval or self.binding.shop_agent_recording
-            if trial_mode and kind in {"fatal", "permission_denied"}:
+            if (trial_mode or meeting["leave_requested"]) and kind in {"fatal", "permission_denied"}:
                 self._notify_recording_block(db, meeting_id)
             return
 
@@ -795,7 +831,7 @@ class MeetingWorkflow:
 
     def can_reissue_notes(self, db, meeting):
         return bool(
-            meeting["admitted"] and meeting["end_reason"] == "host_ended"
+            meeting["admitted"] and self._can_summarize(meeting)
             and self._authorized(db, meeting) and self._transcript(db, meeting)
             and ((meeting["closed"] and meeting["quality"] == "needs_review" and meeting["notes"])
                  or meeting["problem"] == "model_unavailable")
@@ -918,6 +954,8 @@ class MeetingWorkflow:
                 "limited_recording": bool(meeting["limited_recording"]),
                 "transcript": transcript["artifact"], "review_issues": issues,
             }
+            if meeting["end_reason"] == "user_left":
+                note["early_exit"] = True
             if getattr(self.notes, "brief", False):
                 note["format"] = "brief"
             if meeting["project_id"]:
@@ -940,6 +978,12 @@ class MeetingWorkflow:
             meeting and (meeting["sender"], meeting["chat"]) != (self.binding.sender, self.binding.chat)
         ):
             trace(db, meeting_id, "delivery", "fail", "recipient_binding_changed")
+            return "blocked"
+        if (meeting and (meeting["closed"] or meeting["end_reason"])
+                and job["job_key"].startswith(("leave-accepted:", "leave-warning:"))):
+            return "blocked"
+        if (meeting and meeting["leave_requested"]
+                and job["job_key"].startswith(("recording-started:", "recording-requested:"))):
             return "blocked"
         if "wait_until" in payload:
             rejected = waiting_room.notice_guard(self, meeting, job, payload)
@@ -1015,6 +1059,11 @@ class MeetingWorkflow:
                              "project_id": meeting["project_id"]})
 
     def _status(self, db, meeting):
+        if meeting["leave_requested"] and not meeting["end_reason"] and not meeting["closed"]:
+            if db.execute("SELECT 1 FROM jobs WHERE job_key=? AND state='blocked'",
+                          (f"leave:{meeting['id']}",)).fetchone():
+                return "暂未确认退出，代听可能仍在继续。请主持人在 Zoom 中核对 Bot 是否还在会中"
+            return "已请求退出，正在等待 Zoom 确认。如有可用发言，退出后会自动整理纪要"
         if meeting["problem"] == "user_left":
             if not meeting["bot_id"]:
                 return "已取消这场会议的代听"
@@ -1026,7 +1075,7 @@ class MeetingWorkflow:
             "removed": "主持人已将我移出会议",
             "permission_denied": "这场会议未允许录制，无法生成纪要", "fatal": "这场会议未能完成代听",
             "meeting_requires_sign_in": "Zoom 要求登录，我未能加入这场会议",
-            "ended_unknown": "无法确认会议是否由主持人正常结束",
+            "ended_unknown": "未能确认退会原因，无法整理纪要",
             "recording_limit_reached": "已达到本场录制时长上限，我已退出会议，未生成完整纪要",
             "conflicting_end_reason": "会议结束信息存在冲突，需要核对",
             "transcript_failed": "未能取得完整的会议转录，暂时无法提供纪要",
@@ -1046,15 +1095,20 @@ class MeetingWorkflow:
             "recording_not_started_timeout": "入会后等待录制开始超时，未取得转录",
             "retry_expired": "重试已失效，请重新发送本场完整邀请链接",
             "waiting_room_timeout": "在等候室等待主持人放行超时，已退出本场代听",
+            "left_before_recording": "已退出会议。退出前没有开始录制，无法生成纪要",
             "trial_time_limit": "代听已到本次测试时限，未生成纪要",
             AUTO_RECORDING_CHECK_FAILED: "无法确认本场自动录制权限，已停止整理纪要",
         }
         if meeting["problem"]:
             return problems.get(meeting["problem"], "这场会议的代听结果仍需核对")
         if meeting["closed"] and meeting["notes"]:
-            return "已回传待复核稿" if meeting["quality"] == "needs_review" else "纪要已回传"
-        if meeting["end_reason"] == "host_ended":
+            if meeting["quality"] == "needs_review":
+                return "已回传待复核稿"
+            return "已回传截至退出时的纪要" if meeting["end_reason"] == "user_left" else "纪要已回传"
+        if self._can_summarize(meeting):
             if not meeting["admitted"] or not self._transcript(db, meeting):
+                if meeting["end_reason"] == "user_left":
+                    return "已提前退出，正在等待退出前的转录"
                 return "主持人已结束会议，正在等待可用于整理纪要的转录"
             if not self._authorized(db, meeting):
                 return "等待授权生成纪要"

@@ -7,26 +7,26 @@ def guide_section(*, projects, resident, shared=False):
     invite = ("发「项目名：Zoom 参会链接」，或直接发链接后选项目。"
               if projects else "发已获准的 Zoom 参会链接。")
     if shared:
-        invite = ("发 Zoom 链接或「会议号：数字」后选项目，也可发「项目名：Zoom 链接」。支持个人会议室。"
-                  "有密码时请发含密码的完整邀请。代听使用团队共享额度。")
+        invite = ("发 Zoom 链接或「会议号：数字」再选项目，也可发「项目名：Zoom 链接」。支持个人会议室。"
+                  "有密码请发完整邀请。使用团队共享额度。")
     elif resident:
-        invite = "每场需先登记代听授权。支持 Zoom 参会链接和个人会议室链接。有密码时，请用含密码的完整邀请登记。" + invite
-    if projects and not shared:
-        invite += "单独发送链接，或写完整项目名和链接。"
+        invite = "每场需先登记代听授权。支持个人会议室链接，有密码请发完整邀请。" + invite
     if projects:
-        invite += "附说明时不会直接入会。仅需收藏请写「备注：链接」。"
-    waiting = ("- **等候室**　进入时提醒你一次，等满 3 分钟仍未入会再提醒一次。最多等 10 分钟，等待也会消耗团队额度。\n"
-               "- **超时重试**　确认主持人可以放行后，超时起 10 分钟内发「重试入会」，沿用原会议和项目。过期请重发邀请。\n"
+        invite += "仅保存用「备注：链接」。"
+    waiting = ("- **等候室**　进入时提醒，等满 3 分钟再提醒。最多等 10 分钟，等待计入用量。\n"
+               "- **超时重试**　超时后 10 分钟内发「重试入会」，沿用原会议和项目。\n"
                if shared else "")
     archive = "并归入所选项目" if projects else ""
+    stop = ("发「停止代听」提前退出，有可用转录时自动发送片段纪要。"
+            if resident or shared else "发「停止代听」让我退出。")
     return (
         "会议代听与纪要",
         f"- **发起代听**　{invite}\n"
         f"{waiting}"
-        "- **会中**　主持人放行并允许录制后，我会静音代听。发「会议状态」看进度，发「停止代听」让我退出。\n"
-        f"- **会后**　主持人结束会议后，我会自动整理纪要并发回私聊{archive}。每次只推送一条结果。\n"
-        "- **查纪要**　「查看纪要」看结论和下一步，长文用「/会议 纪要 第2页」。"
-        "未通过可发「重试纪要」。",
+        f"- **会中**　主持人放行并允许录制后静音代听。「会议状态」查进度。{stop}\n"
+        f"- **会后**　自动整理纪要，发回私聊{archive}。\n"
+        "- **回看**　「查看纪要」或「/会议 纪要 第2页」。"
+        "待复核或失败发「重试纪要」。",
     )
 
 
@@ -279,8 +279,11 @@ def _brief(note, title, ended_at):
         header.append("项目　" + detail_text(archive["project"]))
     if ended_at:
         end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
-        header.append(end.strftime("%m/%d %H:%M（北京时间）"))
-    if note.get("limited_recording"):
+        label = "代听截止 " if note.get("early_exit") else "结束时间 "
+        header.append(label + end.strftime("%m/%d %H:%M（北京时间）"))
+    if note.get("early_exit"):
+        header.append("仅整理代听期间的发言，未覆盖后续讨论。")
+    elif note.get("limited_recording"):
         header.append("仅整理已录制片段。")
     if note["quality"] != "reviewed":
         header.append("**待复核**　请结合原话核对，或发送「重试纪要」。")
@@ -323,8 +326,11 @@ def _brief(note, title, ended_at):
 
 
 def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -> list[str]:
+    early = note.get("early_exit")
+    scope = "**覆盖范围**　仅整理代听期间的发言，未覆盖后续讨论。" if early else ""
     if note["quality"] == "needs_review" and not note["items"]:
-        return ["**会议纪要待复核**\n\n本场转录已保存，纪要暂时未通过核对。\n\n"
+        return ["**会议纪要待复核**\n\n" + (scope + "\n\n" if early else "") +
+                "本场转录已保存，纪要暂时未通过核对。\n\n"
                 "发送「重试纪要」，我会用本场转录重新整理。"]
     topic = detail_text(note.get("title", "")).removesuffix("会议纪要").strip(" ｜|-—")
     title = f"**{topic}｜会议纪要**" if topic else "**Zoom 会议纪要**"
@@ -337,11 +343,14 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     if archive:
         name = detail_text(archive["project"])
         lines.append(f"项目　{name}" if archive["indexed"] else f"项目　{name}（原文已保存，项目进展暂未更新）")
-    if note.get("limited_recording"):
+    if early:
+        lines.append(scope)
+    elif note.get("limited_recording"):
         lines.append("**覆盖范围**　仅整理已录制片段。")
     if ended_at:
         end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
-        lines.append(f"结束时间 {end:%Y-%m-%d %H:%M}（北京时间）")
+        label = "代听截止" if early else "结束时间"
+        lines.append(f"{label} {end:%Y-%m-%d %H:%M}（北京时间）")
     speakers = dict.fromkeys(
         detail_text(name) for segment in segments
         if (name := private_text(segment["speaker"])) and not _ANONYMOUS_SPEAKER.fullmatch(name)
@@ -387,7 +396,7 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     result = ["\n".join(lines)]
     for block in blocks:
         if len(result[-1]) + len(block) + 1 > target_chars and len(result[-1]) > len(title):
-            result.append(title)
+            result.append(title + ("\n" + scope if early else ""))
         result[-1] += "\n" + block
     if len(result) == 1:
         return result

@@ -292,6 +292,7 @@ def end_reason(sub_code):
         "call_ended_by_host": "host_ended",
         "bot_kicked_from_call": "removed",
         "bot_left_call": "user_left",
+        "bot_received_leave_call": "user_left",
         "timeout_exceeded_in_call_recording": "recording_limit_reached",
     }.get(sub_code, "ended_unknown")
 

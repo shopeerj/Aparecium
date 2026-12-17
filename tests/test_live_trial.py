@@ -1030,6 +1030,158 @@ class LiveTrialTests(unittest.TestCase):
                 "id": BOT_ID, "status_changes": changes, "recordings": []}):
             self.drain()
 
+    def exit_snapshot(self, poller, *, reason="bot_received_leave_call", processing=False):
+        self.status = "host_processing" if processing else "host_ended"
+        data = poller.recall.retrieve(BOT_ID)
+        for change in data["status_changes"]:
+            if change["code"] == "call_ended":
+                change["sub_code"] = reason
+                change["created_at"] = datetime.now(timezone.utc).isoformat()
+        return data
+
+    def poll_snapshot(self, poller, data):
+        poller.next_poll = 0
+        with patch.object(poller.recall, "retrieve", return_value=data):
+            self.drain()
+
+    def test_early_exit_restarts_and_delivers_one_partial_to_origin(self):
+        p = self.start_wait()
+        data = self.exit_snapshot(p, processing=True)
+        self.poll_snapshot(p, dict(data, status_changes=[{"code": "in_call_recording"}]))
+        self.send("other", "停止代听", owner="second")
+        self.drain()
+        self.assertEqual(self.recording_actions(), [])
+        self.send("stop", "停止代听")
+        self.send("duplicate", "停止代听")
+        self.drain()
+        self.assertEqual(self.recording_actions(), ["leave_call"])
+        self.poll_snapshot(p, data)
+        self.assertFalse(self.model_calls)
+        self.send("check", "会议状态")
+        self.drain()
+        self.assertIn("已提前退出", self.messages[-1])
+        self.service = self.new_team(("second",), credit=TeamCredit(self.root / "team"))
+        p = self.service.primary.recall_poller
+        final = self.exit_snapshot(p)
+        self.poll_snapshot(p, final)
+        self.poll_snapshot(p, final)
+        self.assertEqual(self.recording_actions(), ["leave_call"])
+        cards = [(who, msg) for who, msg in zip(self.recipients, self.messages) if "｜会议纪要" in msg]
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0][0], APP.employee_code)
+        self.assertIn("代听截止", cards[0][1])
+        self.assertIn("未覆盖后续讨论", cards[0][1])
+        self.assertNotIn("结束时间", cards[0][1])
+        self.assertEqual(self.model_calls, ["items", "issues"])
+        with p.workflow_store.connect() as db:
+            row = db.execute("SELECT end_reason,limited_recording,closed,usage_complete FROM meetings m "
+                             "JOIN meeting_dispatch_approvals a ON a.meeting_id=m.id").fetchone()
+            self.assertEqual(tuple(row), ("user_left", 1, 1, 1))
+            checked = json.loads(db.execute("SELECT statements FROM project_sources").fetchone()[0])
+            self.assertEqual([item["kind"] for item in checked], ["proposal"])
+        self.send("quote", "Atlas：查看原文 试点今天开始")
+        self.drain()
+        self.assertIn("试点今天开始", self.messages[-1])
+        self.send("read", "查看纪要")
+        self.drain()
+        self.assertIn("代听截止", self.messages[-1])
+
+    def test_early_exit_before_admission_no_retry_or_notes(self):
+        p = self.start_wait()
+        self.send("stop", "停止代听")
+        self.drain()
+        self.poll_snapshot(p, {"status_changes": [{"code": "in_waiting_room"},
+                           {"code": "call_ended", "sub_code": "bot_received_leave_call"}]})
+        self.assertIn("没有开始录制", self.messages[-1])
+        self.assertNotIn("重试入会", self.messages[-1])
+        self.assertFalse(self.model_calls)
+
+    def test_exit_without_private_request_cannot_access_transcript(self):
+        p = self.start_wait()
+        self.poll_snapshot(p, self.exit_snapshot(p))
+        self.assertFalse(self.model_calls)
+        self.assertFalse(any("transcript?" in path for _, _, path in self.calls))
+        with p.workflow_store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM transcripts").fetchone()[0], 0)
+
+    def test_host_end_wins_exit_race_and_keeps_full_notes(self):
+        p = self.start_wait()
+        self.send("stop", "停止代听")
+        self.drain()
+        self.poll_snapshot(p, self.exit_snapshot(p, reason="call_ended_by_host"))
+        self.assertIn("结束时间", self.messages[-1])
+        self.assertNotIn("代听截止", self.messages[-1])
+        self.assertEqual(sum("｜会议纪要" in msg for msg in self.messages), 1)
+
+    def test_exit_cannot_override_permission_denial(self):
+        p = self.start_wait()
+        self.send("stop", "停止代听")
+        self.drain()
+        data = self.exit_snapshot(p)
+        data["status_changes"].insert(1, {"code": "recording_permission_denied"})
+        self.poll_snapshot(p, data)
+        self.assertFalse(self.model_calls)
+        self.assertIn("未允许录制", self.messages[-1])
+
+    def test_exit_uncertain_response_needs_provider_confirmation(self):
+        p = self.start_wait()
+        with patch.object(p.recall, "leave", side_effect=RecallError("transport_error", transient=True)) as leave:
+            self.send("stop", "停止代听")
+            self.drain()
+            self.assertIn("暂未确认退出", self.messages[-1])
+            self.send("stop-again", "停止代听")
+            self.drain()
+            leave.assert_called_once()
+            self.assertFalse(self.model_calls)
+        self.poll_snapshot(p, self.exit_snapshot(p, reason="bot_left_call"))
+        self.assertIn("代听截止", self.messages[-1])
+
+    def test_exit_mismatched_recording_no_partial(self):
+        p = self.start_wait()
+        self.send("stop", "停止代听")
+        self.drain()
+        snapshot = self.exit_snapshot(p)
+        snapshot["recordings"][0]["media_shortcuts"]["transcript"]["recording_id"] = BOT_ID
+        self.poll_snapshot(p, snapshot)
+        self.assertFalse(self.model_calls)
+        self.assertIn("未能取得", self.messages[-1])
+
+    def test_exit_rejected_does_not_authorize_a_separate_departure(self):
+        p = self.start_wait()
+        with patch.object(p.recall, "leave", side_effect=RecallError("http_403")):
+            self.send("stop", "停止代听")
+            self.drain()
+        self.assertIn("暂未确认退出", self.messages[-1])
+        self.poll_snapshot(p, self.exit_snapshot(p))
+        self.assertFalse(self.model_calls)
+        self.assertIn("未能确认退会原因", self.messages[-1])
+
+    def test_early_exit_empty_transcript_only_reports_reason(self):
+        p = self.start_wait()
+        self.send("stop", "停止代听")
+        self.drain()
+        final = self.exit_snapshot(p)
+        self.status = "empty_transcript"
+        self.poll_snapshot(p, final)
+        self.assertIn("没有返回有效发言", self.messages[-1])
+        self.assertFalse(self.model_calls)
+        with p.workflow_store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM project_sources").fetchone()[0], 0)
+
+    def test_reissue_early_exit_notes_keeps_partial_scope(self):
+        p = self.start_wait()
+        self.send("stop", "停止代听")
+        self.drain()
+        with patch.object(p.workflow.notes, "generate", return_value={"invalid": True}):
+            self.poll_snapshot(p, self.exit_snapshot(p))
+        self.assertIn("未覆盖后续讨论", self.messages[-1])
+        self.assertIn("重试纪要", self.messages[-1])
+        self.send("retry", "重试纪要")
+        self.drain()
+        self.assertIn("代听截止", self.messages[-1])
+        self.assertEqual(len(self.dispatched_names), 1)
+        self.assertEqual(self.recording_actions(), ["leave_call"])
+
     def test_wait_reminders_follow_clock_once_across_restart(self):
         now = int(time.time())
         with patch("time.time", return_value=now):
