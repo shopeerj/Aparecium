@@ -148,7 +148,7 @@ def validate(items: list[dict], segments: list[dict]):
     optional = ("owner", "due", "depends_on")
     for item in items:
         if not isinstance(item, dict) or not set(required + optional) <= item.keys() <= set(
-            required + optional + ("related", "status")
+            required + optional + ("related", "status", "support")
         ):
             raise ValueError("invalid meeting note item fields")
         if any(not isinstance(item[key], str) or not item[key].strip() for key in required):
@@ -160,6 +160,15 @@ def validate(items: list[dict], segments: list[dict]):
         original = sources.get(item["segment_id"], "")
         if item["kind"] not in TITLES or quote not in original:
             raise ValueError("invalid meeting note or evidence")
+        support = item.get("support", [])
+        if not isinstance(support, list) or len(support) > 6:
+            raise ValueError("invalid supplementary evidence")
+        for entry in support:
+            if (not isinstance(entry, dict) or set(entry) != {"segment_id", "quote"}
+                    or not isinstance(entry["quote"], str) or not entry["quote"].strip()
+                    or not isinstance(entry["segment_id"], str)
+                    or entry["quote"] not in sources.get(entry["segment_id"], "")):
+                raise ValueError("unsupported supplementary evidence")
         spaced = _HAN_SPACING.sub("", original)
         if any(item.get(key) and _HAN_SPACING.sub("", item[key]) not in spaced for key in evidence_fields):
             raise ValueError("unsupported action metadata")
@@ -209,6 +218,19 @@ def prepare_draft(raw, segments):
             if span != item["quote"]:
                 changes.append("quote_spacing_restored")
                 item["quote"] = span
+            if "support" in item:
+                if not isinstance(item["support"], list) or len(item["support"]) > 6:
+                    raise ValueError("invalid supplementary evidence")
+                restored = []
+                for link in item["support"]:
+                    source = sources[link["segment_id"]]
+                    cited = _source_span(link["quote"], source)
+                    if not cited:
+                        raise ValueError("invalid supplementary quote")
+                    if cited != link["quote"]:
+                        changes.append("quote_spacing_restored")
+                    restored.append(dict(link, quote=cited))
+                item["support"] = restored
             for key in ("owner", "due", "depends_on", "related"):
                 value = item.get(key)
                 if value is None:
@@ -243,6 +265,66 @@ def normalize_draft(draft):
     return draft
 
 
+def brief_issues(draft):
+    items = draft["items"]
+    if len(items) > 6 or sum(len(i["text"]) for i in items) > 320:
+        return ["合并同类信息，压缩为至多六条、正文合计不超过二百四十字。"]
+    return []
+
+
+def _brief(note, title, ended_at):
+    header = [title]
+    archive = note.get("archive")
+    if archive:
+        header.append("项目　" + detail_text(archive["project"]))
+    if ended_at:
+        end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
+        label = "代听截止 " if note.get("early_exit") else "结束时间 "
+        header.append(label + end.strftime("%m/%d %H:%M（北京时间）"))
+    if note.get("early_exit"):
+        header.append("仅整理代听期间的发言，未覆盖后续讨论。")
+    elif note.get("limited_recording"):
+        header.append("仅整理已录制片段。")
+    if note["quality"] != "reviewed":
+        header.append("**待复核**　请结合原话核对，或发送「重试纪要」。")
+    if archive and not archive["indexed"]:
+        header.append("原文已保存，项目进展暂未更新。")
+    sections = [("关键结论", ("decision",)), ("待确认", ("question",)),
+                ("下一步", ("action",)), ("讨论方案", ("proposal",)), ("背景", ("background",))]
+    blocks = []
+    for heading, kinds in sections:
+        lines = []
+        for item in note["items"]:
+            if item["kind"] not in kinds:
+                continue
+            text = detail_text(item["text"])
+            if item["kind"] == "action":
+                status = item.get("status")
+                owner = detail_text(item.get("owner") or "")
+                due = detail_text(item.get("due") or "")
+                if owner:
+                    text = f"{owner}　{text}"
+                if due:
+                    text += f"（{due}）"
+                if item.get("depends_on"):
+                    text += "，前提是" + detail_text(item["depends_on"])
+                if status and status != "待执行":
+                    text = f"{status} · {text}"
+            elif item["kind"] == "proposal" and item.get("status"):
+                text = f"{item['status']} · {text}"
+            elif item["kind"] == "question" and item.get("owner"):
+                text += "（" + detail_text(item["owner"]) + " 跟进）"
+            if text and text not in lines:
+                lines.append(text)
+        if heading == "待确认" and archive and archive["conflict"]:
+            lines.append("与项目已有记录存在分歧，请查「最新进展」核对原话。")
+        if lines:
+            blocks.append("**" + heading + "**\n" + "\n".join("- " + line for line in lines))
+    if archive and archive["indexed"]:
+        blocks.append("查原话请发「" + detail_text(archive["project"]) + "：查看原文 关键词」。")
+    return "\n\n".join(part for part in [title, "\n".join(header[1:]), *blocks] if part)
+
+
 def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -> list[str]:
     early = note.get("early_exit")
     scope = "**覆盖范围**　仅整理代听期间的发言，未覆盖后续讨论。" if early else ""
@@ -252,6 +334,10 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
                 "发送「重试纪要」，我会用本场转录重新整理。"]
     topic = detail_text(note.get("title", "")).removesuffix("会议纪要").strip(" ｜|-—")
     title = f"**{topic}｜会议纪要**" if topic else "**Zoom 会议纪要**"
+    if note.get("format") == "brief":
+        brief = _brief(note, title, ended_at)
+        if len(brief) <= min(target_chars, 1000):
+            return [brief]
     lines = [title, ""]
     archive = note.get("archive")
     if archive:

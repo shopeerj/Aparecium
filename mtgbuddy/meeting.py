@@ -880,6 +880,8 @@ class MeetingWorkflow:
         try:
             raw = self._notes_call(job, self.notes.generate, segments, json.loads(meeting["feedback"] or "[]"))
             draft, changes, issues = prepare_draft(raw, segments)
+            if getattr(self.notes, "brief", False):
+                issues.extend(meeting_notes.brief_issues(draft))
         except TimeoutError:
             self._model_blocked(db, job)
             return "blocked"
@@ -954,6 +956,8 @@ class MeetingWorkflow:
             }
             if meeting["end_reason"] == "user_left":
                 note["early_exit"] = True
+            if getattr(self.notes, "brief", False):
+                note["format"] = "brief"
             if meeting["project_id"]:
                 note["project_id"] = meeting["project_id"]
             if meeting["note_revision"] > 1:

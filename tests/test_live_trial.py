@@ -428,8 +428,9 @@ class LiveTrialTests(unittest.TestCase):
         self.poll("host_ended")
         self.assertEqual(self.model_calls, ["items", "issues"])
         self.assertIn("试点启动安排｜会议纪要", self.messages[-1])
-        for heading in ("会议背景", "关键结论", "待确认问题", "行动项"):
-            self.assertIn(heading, self.messages[-1])
+        self.assertIn("关键结论", self.messages[-1])
+        for heading in ("会议背景", "待确认问题", "行动项", "转录中未见明确事项"):
+            self.assertNotIn(heading, self.messages[-1])
         self.assertNotRegex("\n".join(self.messages), r"(?:M|T)\d{4}")
         self.assertEqual(sum("向主持人申请录制。请主持人" in message for message in self.messages), 1)
 
@@ -622,8 +623,8 @@ class LiveTrialTests(unittest.TestCase):
         self.assertEqual(len(results),1)
         text, = results
         self.assertEqual(self.message_tags[-1],"interactive_message")
-        for part in ("01｜会议背景", "02｜关键结论", "03｜待确认问题", "04｜行动项",
-                     "预计完成时间 待确认", "项目进展暂未更新", "项目　Atlas"):
+        self.assertNotIn("预计完成时间 待确认", text)
+        for part in ("下一步", "核对试点", "项目进展暂未更新", "项目　Atlas"):
             self.assertIn(part,text)
         for part in ("项目归档", "捏造的发言", "周五", "待复核"):
             self.assertNotIn(part,text)
@@ -646,7 +647,7 @@ class LiveTrialTests(unittest.TestCase):
         self.send("retry", "重试纪要")
         self.drain()
         self.assertEqual(len(self.messages)-before,1)
-        self.assertIn("01｜会议背景",self.messages[-1])
+        self.assertIn("关键结论",self.messages[-1])
         self.assertIn("项目　Atlas",self.messages[-1])
         with worker.workflow_store.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM project_sources WHERE state='indexed'").fetchone()[0],2)

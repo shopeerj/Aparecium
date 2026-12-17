@@ -15,7 +15,10 @@ from .storage import encode
 MODEL = "gpt-6.2-sol"
 TEXT = {"type": "string"}
 OPTIONAL_TEXT = {"type": ["string", "null"]}
+SUPPORT = {"type": "object", "properties": {"segment_id": TEXT, "quote": TEXT},
+           "required": ["segment_id", "quote"], "additionalProperties": False}
 ITEM_FIELDS = {
+    "support": {"type": "array", "items": SUPPORT},
     "kind": {"type": "string", "enum": list(TITLES)},
     "text": TEXT, "segment_id": TEXT, "quote": TEXT,
     "owner": OPTIONAL_TEXT, "due": OPTIONAL_TEXT, "depends_on": OPTIONAL_TEXT,
@@ -45,15 +48,23 @@ GENERATE = (
     "正文用简洁自然的中文，去掉口头禅、重复和对话残句，不写段落编号、内部状态或处理过程。"
     "编号和逐字证据只填 segment_id 与 quote。quote 必须从对应原文逐字复制，保留空格和标点。"
 )
-REVIEW = (
-    "独立核对议题标题和纪要与转录。查关键内容遗漏、口径和前提遗漏、角色错配、"
-    "把设想写成决定、把计划写成完成、无依据的负责人、时间和依赖。"
-    "检查正文语句是否具体、准确、可供未参会者理解，是否混入内部标识。"
-    "明确分工且未确认完成的行动用待执行，核对结果未明的事项可同时列为待确认问题。"
-    "以原文中的相对时间为准，不要求补出具体日期。核对正文是否残留没有原文依据的时间或负责人。"
-    "已采纳或取消的曾议方案不要呈现为仍可选择。着重检查事实与决策含义。"
-    "只指出会影响理解、决策或执行的事实问题与重要遗漏。转录中无法确定的指代、目的或范围，"
-    "候选稿已说明待确认时，不要求推断。issues 仅列需要修正的问题及证据段落。全部通过则返回空数组。"
+BRIEF = (
+    "交付一屏内能读完的决策摘要。只保留影响下一步的核心信息，优先写四到五条，最多六条，不必凑数。"
+    "标题写具体议题，最多十八字。每条一句话，尽量在三十五字内，正文目标一百六十字，合计不超过二百四十字。"
+    "先写最重要的已确认结果及影响。未定案时直说卡在哪里，保留双方实质分歧和关键前提。"
+    "只有影响执行的待确认问题才保留。行动写动作和交付物，负责人和时间放在字段里。"
+    "同一进展只写一次，省略过程、次要数据、寒暄、逐人发言和已被取代的方案。"
+    "上述取舍优先于展开过程的要求。保留改变结论的约束，未明确的承诺不能补写。"
+    "先从全篇找出影响决策和执行的主线。主引文逐字摘录，为必要的条件、修正和补充单独在 support 列举其他段的连续原话。"
+    "每条最多六段补充引文，无补充填空数组。所有引文必须支持同一事项，按最后的明确共识表述。不要拼接原话。"
+)
+REVIEW_BRIEF = (
+    "你独立审核给决策者的一屏会议要点。完整讨论保留在项目中，本摘要重点列最重要的决定、未决问题与下一步。"
+    "逐条核对标题、正文和字段。主引文和 support 补充引文共同支撑表述，结合完整转录核实前提、数据范围、"
+    "后续修正、分歧、最终状态和执行责任。把建议当成结论、推测时间或负责人、缺少必要条件均须指出。"
+    "检查是否漏掉最重要的最终决定、会改变执行方向的分歧或关键承诺。若遗漏足以误导读者，指出替换哪条次要内容。"
+    "六条以内的摘要允许省略其他子议题、背景、过程、例子和次要待办。不要以逐项覆盖为验收标准。"
+    "issues 只列实质性错误及必要修正，每项给可核对的具体段号和修订建议。无问题返回空数组。"
 )
 _CITATION_FIELDS = {"source": TEXT, "quote": TEXT}
 _PROJECT_FIELDS = {
@@ -99,6 +110,7 @@ PROJECT_INTERPRET = (
 
 
 class CodexNotes:
+    brief = True
     model = MODEL
     cost = None  # ChatGPT workspace charges are not provided by codex exec.
 
@@ -108,12 +120,12 @@ class CodexNotes:
         self.run = run
 
     def generate(self, segments, feedback):
-        return self._call("generate", {"title": TEXT, "items": {"type": "array", "items": ITEM_SCHEMA}}, GENERATE, {
+        return self._call("generate", {"title": TEXT, "items": {"type": "array", "items": ITEM_SCHEMA}}, GENERATE + BRIEF, {
             "segments": segments, "revision_feedback": feedback,
         })
 
     def review(self, segments, draft):
-        return self._call("review", {"issues": {"type": "array", "items": TEXT}}, REVIEW, {
+        return self._call("review", {"issues": {"type": "array", "items": TEXT}}, REVIEW_BRIEF, {
             "segments": segments, "candidate": draft,
         })["issues"]
 
