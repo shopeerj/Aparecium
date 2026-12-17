@@ -52,6 +52,18 @@ class MeetingBriefTests(unittest.TestCase):
         self.assertEqual([x["kind"] for x in _validate(values, evidence, "reviewed")],
                          ["proposal", "decision", "proposal"])
 
+    def test_context_precedes_decisions_and_steps_in_both_layouts(self):
+        note = dict(format="brief", title="试用安排", quality="reviewed", items=[
+            dict(kind="action", text="发布使用指南"),
+            dict(kind="context", text="新用户试用导出工具，需厘清登录与下载权限。"),
+            dict(kind="decision", text="登录需账号，下载需单独授权。")])
+        for size in (1400, 180):
+            text = "".join(pages(note, size))
+            self.assertLess(text.index("新用户"), text.index("登录需账号"))
+            self.assertLess(text.index("登录需账号"), text.index("发布使用指南"))
+            self.assertEqual(text.count("新用户"), 1)
+        self.assertTrue(brief_issues({"items": note["items"] * 2}))
+
     def test_only_unique_contiguous_han_spacing_in_meetings(self):
         raw = self.statement("周五验收")
         for quality, expected in (("reviewed", "decision"), ("needs_review", "proposal"), ("partial", "proposal")):
