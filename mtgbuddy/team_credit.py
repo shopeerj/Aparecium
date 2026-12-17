@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from urllib.parse import urlsplit
 
-from .recall import EMBEDDED_PASSWORD, resolve_zoom_invitation, zoom_url
+from .recall import EMBEDDED_PASSWORD, TEAM_WAIT_SECONDS, resolve_zoom_invitation, zoom_url
 from .storage import encode, now
 
 
@@ -12,7 +12,7 @@ from .storage import encode, now
 BOT_RATE = 50
 TEXT_RATE = 15
 UNITS_PER_CENT = 3600
-OVERHEAD = 180  # joining, waiting room, permission and final processing
+OVERHEAD = TEAM_WAIT_SECONDS + 120  # waiting, plus joining, permission and final processing
 DEFAULT_RECORDING_SECONDS = 4 * 3600
 PROBLEMS = {
     "credit_exhausted": "团队代听额度不足，本场未安排代听。已保存的纪要仍可查看",

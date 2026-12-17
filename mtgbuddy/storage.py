@@ -212,6 +212,12 @@ CREATE TABLE IF NOT EXISTS meeting_dispatch_approvals (
     meeting_id INTEGER NOT NULL UNIQUE REFERENCES meetings(id),
     usage_complete INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS meeting_waiting (
+    meeting_id INTEGER PRIMARY KEY REFERENCES meetings(id),
+    entered_at REAL,
+    timeout_at REAL,
+    offered_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS transcripts (
     meeting_id INTEGER REFERENCES meetings(id),
     recording_id TEXT NOT NULL,

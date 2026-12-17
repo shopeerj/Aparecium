@@ -24,7 +24,7 @@ from mtgbuddy.seatalk import ACK, SeaTalkClient, SeaTalkConfig
 from mtgbuddy.skills.meeting_notes import prepare_draft, validate_draft
 from mtgbuddy.storage import encode
 from mtgbuddy.team_pilot import TeamPilot, load_private_users, resident_lock
-from mtgbuddy.team_credit import TeamCredit, DEFAULT_RECORDING_SECONDS
+from mtgbuddy.team_credit import TeamCredit, DEFAULT_RECORDING_SECONDS, OVERHEAD
 from mtgbuddy.trial import LiveTrial, START_COMMAND
 from mtgbuddy.zoom_oauth import ZoomError
 
@@ -146,6 +146,7 @@ class LiveTrialTests(unittest.TestCase):
             self.assertEqual(path, "/api/v1/bot/")
             self.assertEqual(payload["meeting_url"], self.expected_zoom_url)
             self.dispatched_names.append(payload["bot_name"])
+            self.leave_config = payload["automatic_leave"]
             if self.recording_limit is None:
                 self.assertNotIn("in_call_recording_timeout", payload["automatic_leave"])
             else:
@@ -276,8 +277,9 @@ class LiveTrialTests(unittest.TestCase):
             "type": "turn.completed", "usage": {"input_tokens": 250, "output_tokens": 60},
         }) + "\n", "")
 
-    def send(self, event_id, content=URL, *, owner=APP.employee_code, signed=True):
+    def send(self, event_id, content=URL, *, owner=APP.employee_code, signed=True, sent=None):
         raw = encode({
+            **({"timestamp": sent} if sent is not None else {}),
             "app_id": APP.app_id, "event_type": "message_from_bot_subscriber", "event_id": event_id,
             "event": {"employee_code": owner, "message": {"tag": "text", "text": {"content": content}}},
         }).encode()
@@ -857,6 +859,8 @@ class LiveTrialTests(unittest.TestCase):
         self.send("member-help", "/help", owner=employee)
         self.drain()
         self.assertIn("团队共享额度", self.messages[-1])
+        for part in ("进入时", "3 分钟", "10 分钟", "重试入会"):
+            self.assertIn(part, self.messages[-1])
         self.assertNotIn("登记", self.messages[-1])
         for who in (APP.employee_code, employee):
             self.send("create-" + who, "新建项目 Atlas", owner=who)
@@ -984,7 +988,7 @@ class LiveTrialTests(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertGreater(later, 0)
         self.assertLess(later, seconds)
-        self.assertLessEqual((seconds + later) * 65 + 2 * 180 * 50, 471 * 3600)
+        self.assertLessEqual((seconds + later) * 65 + 2 * OVERHEAD * 50, 471 * 3600)
         self.assertEqual(credit.quote(third)[1], "credit_reserved")
         credit.settle("a", {})
         self.assertEqual(credit.quote(third)[1], "credit_reserved")
@@ -995,9 +999,199 @@ class LiveTrialTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             TeamCredit(self.root, initial_cents=471)
 
+    def start_wait(self, cents=471):
+        credit = TeamCredit(self.root / "team", initial_cents=cents)
+        self.service = self.new_team(("second",), credit=credit)
+        self.status = "waiting_room"
+        self.send("project", "新建项目 Atlas")
+        self.drain()
+        poller = self.service.primary.recall_poller
+        poller.next_poll = 0
+        self.recording_limit = credit.quote(URL)[0]
+        self.send("invite", "Atlas：" + URL)
+        self.drain()
+        self.assertEqual(self.leave_config["waiting_room_timeout"], 600)
+        self.assertEqual(self.leave_config["noone_joined_timeout"], 60)
+        self.assertIn("已进入 Zoom 等候室", self.messages[-1])
+        return poller
+
+    def wait_result(self, poller, now, *, done=True, extra=(), reason="timeout_exceeded_waiting_room"):
+        def stamp(offset):
+            return datetime.fromtimestamp(now + offset, timezone.utc).isoformat()
+
+        changes = [{"code": "joining_call", "created_at": stamp(-606)},
+                   {"code": "in_waiting_room", "created_at": stamp(-601)}, *extra,
+                   {"code": "call_ended", "sub_code": reason, "created_at": stamp(-1)}]
+        if done:
+            changes.append({"code": "done", "created_at": stamp(0)})
+        poller.next_poll = 0
+        with patch.object(poller.recall, "retrieve", return_value={
+                "id": BOT_ID, "status_changes": changes, "recordings": []}):
+            self.drain()
+
+    def test_wait_reminders_follow_clock_once_across_restart(self):
+        now = int(time.time())
+        with patch("time.time", return_value=now):
+            self.start_wait()
+        for delta in (1, 179, 180, 181, 599, 600):
+            with patch("time.time", return_value=now + delta):
+                self.service = self.new_team(("second",), credit=TeamCredit(self.root / "team"))
+                self.drain()
+            self.assertEqual(sum("已进入 Zoom 等候室" in m for m in self.messages), 1)
+            self.assertEqual(sum("等待 3 分钟" in m for m in self.messages), int(delta >= 180))
+        self.assertFalse(any("重试入会" in m for m in self.messages))
+        self.assertEqual(len(self.dispatched_names), 1)
+        self.assertTrue(all(who == APP.employee_code for who in self.recipients))
+
+    def test_restart_drops_queued_reminder_if_admitted(self):
+        poller = self.start_wait()
+        with patch("time.time", return_value=time.time() + 190):
+            poller.next_poll = 0
+            self.assertTrue(poller.step())
+            self.service = self.new_team(("second",), credit=TeamCredit(self.root / "team"))
+            self.status = "awaiting_permission"
+            self.drain()
+            self.status = "waiting_room"  # stale snapshot after admission
+            self.service.primary.recall_poller.next_poll = 0
+            self.drain()
+        self.assertFalse(any("等待 3 分钟" in msg for msg in self.messages))
+
+    def test_wait_timeout_explicit_retry_private_project_and_idempotency(self):
+        poller = self.start_wait()
+        now = int(time.time())
+        self.wait_result(poller, now)
+        self.assertIn("重试入会", self.messages[-1])
+        self.assertEqual(len(self.dispatched_names), 1)
+        with self.service.team_credit._connect() as db:
+            self.assertEqual(db.execute("SELECT spent FROM dispatch").fetchone()[0], 606 * 50)
+        self.service = self.new_team(("second",), credit=TeamCredit(self.root / "team"))
+        self.drain()
+        sent = int(time.time()) + 1
+        self.send("cross", "重试入会", owner="second", sent=sent)
+        self.send("old", "重试入会", sent=now - 5)
+        self.send("missing", "重试入会")
+        self.send("future", "重试入会", sent=sent + 60)
+        self.assertFalse(self.send("unsigned", "重试入会", sent=sent, signed=False)[2])
+        self.drain()
+        self.assertEqual(len(self.dispatched_names), 1)
+        poller = self.service.primary.recall_poller
+        with patch.object(poller.recall, "create", return_value="f3315245-159a-48c1-8be0-94513979d0ba") as create:
+            self.assertTrue(self.send("retry", "重试入会", sent=sent)[2])
+            self.assertFalse(self.send("retry", "重试入会", sent=sent)[2])
+            self.send("again", "retry join", sent=sent)
+            self.drain()
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[0], URL)
+        with poller.workflow_store.connect() as db:
+            rows = db.execute("SELECT project_id,zoom_url,sender FROM meetings ORDER BY id").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(rows[0]["project_id"])
+            self.assertEqual(tuple(rows[0]), tuple(rows[1]))
+        self.assertFalse(any("pwd=" in msg for msg in self.messages))
+
+    def test_retry_checks_settlement_and_remaining_credit(self):
+        poller = self.start_wait(cents=13)
+        now = int(time.time())
+        self.wait_result(poller, now, done=False)
+        self.send("early", "重试入会", sent=now + 1)
+        self.drain()
+        self.assertIn("结算", self.messages[-1])
+        self.wait_result(poller, now)
+        self.send("poor", "重试入会", sent=now + 1)
+        self.drain()
+        self.assertIn("额度不足", self.messages[-1])
+        self.assertEqual(len(self.dispatched_names), 1)
+
+    def test_retry_expires_even_after_accept_before_dispatch(self):
+        poller = self.start_wait()
+        now = int(time.time())
+        self.wait_result(poller, now)
+        self.send("retry", "重试入会", sent=now + 1)
+        self.assertTrue(self.service.primary._relay())
+        self.assertTrue(poller.workflow.step())
+        with patch("time.time", return_value=now + 600):
+            self.drain()
+        self.assertEqual(len(self.dispatched_names), 1)
+        self.assertIn("重试已失效", self.messages[-1])
+
+    def test_no_retry_from_conflicting_history(self):
+        poller = self.start_wait()
+        self.wait_result(poller, int(time.time()), extra=[{"code": "in_call_not_recording"}])
+        self.assertNotIn("重试入会", self.messages[-1])
+        self.send("retry", "重试入会", sent=int(time.time()))
+        self.drain()
+        self.assertEqual(len(self.dispatched_names), 1)
+
+    def test_wait_stop_cancels_queued_notice_and_late_timeout(self):
+        poller = self.start_wait()
+        with patch("time.time", return_value=time.time() + 190):
+            poller.next_poll = 0
+            self.assertTrue(poller.step())
+            self.send("stop", "停止代听")
+            self.drain()
+            self.wait_result(poller, int(time.time()))
+        self.assertFalse(any("等待 3 分钟" in msg or "重试入会" in msg for msg in self.messages))
+        self.assertIn("leave_call", self.recording_actions())
+        self.send("retry", "重试入会", sent=int(time.time()))
+        self.drain()
+        self.assertEqual(len(self.dispatched_names), 1)
+
+    def test_pending_new_invite_blocks_retry_without_consuming_choice(self):
+        poller = self.start_wait()
+        now = int(time.time())
+        self.wait_result(poller, now, reason="call_ended_by_platform_waiting_room_timeout")
+        self.assertIn("重试入会", self.messages[-1])
+        self.send("other", URL.replace("12345678901", "9876543210"))
+        self.drain()
+        self.send("retry", "重试入会", sent=now + 1)
+        self.drain()
+        self.assertIn("待选项目", self.messages[-1])
+        with poller.workflow_store.connect() as db:
+            self.assertIsNotNone(db.execute("SELECT offered_at FROM private_invites").fetchone()[0])
+        self.assertEqual(len(self.dispatched_names), 1)
+
+    def test_delayed_first_poll_uses_provider_entry_and_skips_arrival(self):
+        credit = TeamCredit(self.root / "team", initial_cents=471)
+        self.service = self.new_team((), credit=credit)
+        self.send("project", "新建项目 Atlas")
+        self.drain()
+        poller = self.service.primary.recall_poller
+        poller.next_poll = 0
+        entered = datetime.now(timezone.utc) - timedelta(seconds=185)
+        snapshot = {"id": BOT_ID, "status_changes": [
+            {"code": "joining_call"}, {"code": "in_waiting_room", "created_at": entered.isoformat()}]}
+        with patch.object(poller.recall, "retrieve", return_value=snapshot):
+            self.send("join", "Atlas：" + URL)
+            self.drain()
+        self.assertIn("等待 3 分钟", self.messages[-1])
+        self.assertNotIn("已进入 Zoom 等候室", "".join(self.messages))
+        self.wait_result(poller, int(time.time()) - 601)
+        self.assertIn("超时", self.messages[-1])
+        self.assertNotIn("重试入会", self.messages[-1])
+        self.send("retry", "重试入会", sent=int(time.time()))
+        self.drain()
+        self.assertEqual(len(self.dispatched_names), 1)
+
+    def test_retry_refuses_changed_target_and_unverified_offer(self):
+        poller = self.start_wait()
+        now = int(time.time())
+        self.wait_result(poller, now)
+        with poller.workflow_store.connect(write=True) as db:
+            db.execute("UPDATE meeting_waiting SET offered_at=NULL")
+        self.send("no-receipt", "重试入会", sent=now + 1)
+        self.drain()
+        self.assertIn("没有可直接重试", self.messages[-1])
+        with poller.workflow_store.connect(write=True) as db:
+            db.execute("UPDATE meeting_waiting SET offered_at=?", (now,))
+            db.execute("UPDATE meetings SET zoom_url=?", (URL.replace("fixture", "changed"),))
+        self.send("changed", "重试入会", sent=now + 1)
+        self.drain()
+        self.assertIn("没有可直接重试", self.messages[-1])
+        self.assertEqual(len(self.dispatched_names), 1)
+
     def test_team_plain_number_first_project_and_last_prepaid_minutes(self):
-        # Five cents cover the overhead and just over two minutes of recording.
-        credit = TeamCredit(self.root / "team", initial_cents=5)
+        # Thirteen cents cover the overhead and just over two minutes of recording.
+        credit = TeamCredit(self.root / "team", initial_cents=13)
         self.service = self.new_team(("second",), credit=credit)
         numeric = "https://example.zoom.us/j/1234567890"
         self.send("invite-first", numeric, owner="second")
@@ -1005,11 +1199,11 @@ class LiveTrialTests(unittest.TestCase):
         self.assertIn("新建项目", self.messages[-1])
         self.assertFalse(self.calls)
         self.status = "waiting_room"
-        self.recording_limit = (5 * 3600 - 180 * 50) // 65
+        self.recording_limit = (13 * 3600 - OVERHEAD * 50) // 65
         self.expected_zoom_url = numeric
         self.send("choose-new", "新建项目 2030 Atlas 演练", owner="second")
         self.drain()
-        self.assertIn("最多可录制 2 分钟", self.messages[-1])
+        self.assertTrue(any("最多可录制 2 分钟" in msg for msg in self.messages))
         self.assertEqual([p for _, method, p in self.calls if method == "POST"], ["/api/v1/bot/"])
         self.send("parallel-no-room", URL)
         self.drain()
