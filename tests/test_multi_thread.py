@@ -126,6 +126,23 @@ class MultiThreadTests(unittest.TestCase):
             self.assertNotIn("alpha", listing)
             self.assertEqual(run.reads, [])
 
+    def test_unscoped_number_cannot_switch_projects_after_unlink_and_restart(self):
+        run = self.runbot
+        with run.team() as port:
+            for name, link in (("Atlas", FIRST), ("Beta", SECOND)):
+                run.chat(port, "新建项目 " + name)
+                run.chat(port, name + "：绑定 " + link)
+            run.prove(port, "second-share")
+            self.assertIn("项目", run.chat(port, "解绑线程 1"))
+            self.assertIn("已解除", run.chat(port, "Atlas：解绑线程 1"))
+            remaining = run.rows()
+        with run.team() as port:
+            for cmd in ("暂停线程同步 1", "解绑线程 1"):
+                self.assertIn("项目", run.chat(port, cmd))
+                self.assertEqual(run.rows(), remaining)
+            self.assertIn("已暂停", run.chat(port, "Beta：暂停线程同步"))
+            self.assertIn("已解除", run.chat(port, "Beta：解绑线程"))
+
     def test_upgrade_rebuilds_local_choices_and_expires_old_prompts(self):
         run = self.runbot
         with run.team() as port:

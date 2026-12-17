@@ -136,8 +136,15 @@ class ThreadRegistry:
         multiple = len(rows) > 1
         if selector:
             if re.fullmatch(r"[0-9]{1,12}", selector):
-                if not project and len({r["project_id"] for r in rows}) > 1:
-                    return "序号只在项目内有效。请带上项目名，例如「/Atlas：" + action + " 1」。"
+                # Retired registrations still disambiguate a delayed or repeated command.
+                # An old account-wide slot must not silently select another local thread.
+                if not project and (db.execute(
+                    "SELECT COUNT(DISTINCT project_id) FROM project_thread_number WHERE owner=?",
+                    (self.owner,),
+                ).fetchone()[0] > 1 or any(
+                    r["local_number"] == int(selector) and r["slot"] != int(selector) for r in rows
+                )):
+                    return "序号只在项目内有效。请先发送「项目名：线程列表」，再带上项目名操作。"
                 if minutes and project and len(rows) == 1 and rows[0]["local_number"] != int(selector):
                     return (f"没有匹配的序号。这个项目只有一条线程，"
                             f"请直接发送「{detail_text(project['name'])}：线程纪要」。")
