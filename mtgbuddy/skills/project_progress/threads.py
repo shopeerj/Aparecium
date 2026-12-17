@@ -159,7 +159,11 @@ class ThreadSync:
             error = self.binding_error(command)
             if error:
                 return error
-            return self._begin(db, project, binding)
+            answer = self._begin(db, project, binding)
+            if binding is None:
+                from ...private_tasks import remember_binding
+                remember_binding(db, self.owner, event_id, _binding(db, self.owner, self.thread_id)["binding_key"])
+            return answer
         if command == "解绑线程" and not binding:
             self._clear_offer(db)
         if not binding:

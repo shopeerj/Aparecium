@@ -41,6 +41,7 @@ flowchart TD
 | 消息怎样进入项目 | `project_pilot.py`、`meeting.py`、`skills/project_progress/__init__.py` | 项目有独立 ID。待选队列、连续录入及已绑定项目不混用 |
 | 怎样同步多条讨论 | `team_pilot.py`、`skills/project_progress/thread_registry.py`、`thread_confirmation.py`、`threads.py`、`thread_minutes.py` | `--multi-thread` 按已验证用户和根链接登记。本人提及与分享链接不一致时，由本人在私聊核对。生效后按群和回调线程收录。原文按所属项目查询，纪要和控制命令定位单条绑定，发送前复核 |
 | 谁决定派会 | `team_credit.py`、`recall_runtime.py`、`recall.py` | 先核对配置、额度与回执，保留 Zoom 主持人准入及录制控制 |
+| 纪要和项目原话 | [简版设计](meeting-brief-thinking.md) | 新版摘要由独立复核把关。项目引文可严格还原汉字间空格，关键词可查当前版本未摘录的发言。 |
 | 如何生成纪要 | `codex_notes.py`、[会议规范](../mtgbuddy/skills/meeting_notes/SKILL.md) | 常驻模式使用公司 Codex CLI 的 `gpt-6.2-sol`。生成、复核和修订分开。每版只主动交付一次 |
 | 结论怎样变化 | [项目规范](../mtgbuddy/skills/project_progress/SKILL.md)、`skills/project_progress/tracker.py` | 最新可用证据、冲突并列、确认后更新、旧结论和引文可追溯 |
 | 怎样恢复 | `storage.py`、`live_receipts.py` | SQLite 作业、判定记录、外部操作回执及本机文件分开。结果不确定时先查回执 |

@@ -19,6 +19,8 @@ def setup(store):
             root TEXT UNIQUE, created INTEGER NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS dm_jobs(
             job INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES dm_tasks(id))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dm_bindings(
+            binding_key TEXT PRIMARY KEY, task INTEGER NOT NULL REFERENCES dm_tasks(id))""")
         db.execute("""CREATE TABLE IF NOT EXISTS dm_join(
             task INTEGER PRIMARY KEY REFERENCES dm_tasks(id), project TEXT NOT NULL, label TEXT NOT NULL,
             url TEXT NOT NULL, name TEXT NOT NULL, policy TEXT NOT NULL, prompt TEXT UNIQUE,
@@ -43,9 +45,38 @@ def inherit(db, job, before):
         db.execute("INSERT OR IGNORE INTO dm_jobs SELECT id,? FROM jobs WHERE id>?", (task, before))
 
 
+def remember_binding(db, owner, event_id, binding_key):
+    # Binding callbacks arrive in a later transaction. Scope to this exact
+    # registration, never a project name or the most recent invitation.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dm_bindings'").fetchone():
+        return
+    row = _event_task(db, event_id)
+    if row and row["owner"] == row["chat"] == owner:
+        db.execute("INSERT OR IGNORE INTO dm_bindings VALUES (?,?)", (binding_key, row["id"]))
+
+
+def _binding_task(db, job, owner):
+    key = job["job_key"]
+    if key.startswith("thread-bound:"):
+        keys = [key.partition(":")[2]]
+    elif key.startswith("thread-review:"):
+        keys = [r[0] for r in db.execute(
+            "SELECT binding_key FROM project_thread_review WHERE owner=? AND prompt_key=?", (owner, key))]
+    else:
+        return None
+    if len(keys) != 1:
+        return None
+    row = db.execute("""SELECT d.task FROM dm_bindings d JOIN project_thread_binding b USING(binding_key)
+                        JOIN dm_tasks t ON d.task=t.id AND b.owner=t.owner
+                        WHERE b.owner=? AND t.chat=? AND d.binding_key=?""", (owner, owner, keys[0])).fetchone()
+    return row[0] if row else None
+
+
 def _event_task(db, event_id):
     return db.execute("""SELECT t.* FROM dm_tasks t JOIN dm_jobs d ON d.task=t.id
-                         JOIN jobs j ON j.id=d.job WHERE j.job_key=?""", ("seatalk:" + event_id,)).fetchone()
+                         JOIN jobs j ON j.id=d.job WHERE j.job_key IN (?,?) AND j.kind='seatalk'
+                         AND json_extract(j.payload,'$.id')=?""",
+                      ("seatalk:" + event_id, event_id, event_id)).fetchone()
 
 
 def _title(event, text):
@@ -53,10 +84,16 @@ def _title(event, text):
         return "PDF 导入"
     if private_intent.quick_help(text):
         return "使用指南" if re.search(r"[\u3400-\u9fff]", text) else "Aparecium guide"
-    if invitations.ZOOM.search(text) or "代听" in text or "会议" in text:
-        return "会议代听"
+    if re.search(r"(?:^|[：:])\s*(?:备注[：:]|note:)", text, re.I):
+        return "项目备注"
+    if "查看原文" in text or "查看历史原文" in text:
+        return "原文查询"
     if "线程" in text or "绑定" in text:
         return "线程纪要" if "纪要" in text else "线程管理"
+    if "查看纪要" in text or "重试纪要" in text or "会议 纪要" in text:
+        return "会议纪要"
+    if invitations.ZOOM.search(text) or "代听" in text or "会议" in text:
+        return "会议代听"
     if text.startswith(("/改名", "/参会名", "/恢复默认名")):
         return "Zoom 参会名"
     if text.startswith("/"):
@@ -139,9 +176,17 @@ def _management(workflow, command):
             or (workflow.thread_sync and workflow.thread_sync.manages(command)))
 
 
+def _new_task(db, job, owner, chat, title):
+    task = job["id"]
+    db.execute("INSERT INTO dm_tasks VALUES(?,?,?,?,NULL,?)", (task, owner, chat, title, int(time.time())))
+    db.execute("INSERT INTO dm_jobs VALUES(?,?)", (task, task))
+    return task
+
+
 def prepare(workflow, db, job, event, shortcuts):
     """Return a validated legacy command or handle the request here."""
     if "thread_project" in event:
+        _new_task(db, job, event["sender"], event["chat"], "线程绑定")
         return event
     text = event["text"].strip()
     slash = text.startswith("/")
@@ -186,8 +231,9 @@ def prepare(workflow, db, job, event, shortcuts):
             title += "｜" + detail_text(matches[0]["name"])[:40]
         elif text.startswith("/新建项目 ") and re.fullmatch(r"[\w .-]{1,40}", text[6:]):
             title += "｜" + detail_text(text[6:])
-        task = job["id"]
-        db.execute("INSERT INTO dm_tasks VALUES(?,?,?,?,NULL,?)", (task, owner, chat, title, int(time.time())))
+        if text.split() and text.split()[0] in workflow.team_views:
+            title = text.split()[0][1:]
+        task = _new_task(db, job, owner, chat, title)
     db.execute("INSERT OR IGNORE INTO dm_jobs VALUES(?,?)", (job["id"], task))
     if slash and command.casefold() in ("确认代听", "confirm", "取消", "cancel"):
         return reply(_confirm(workflow, db, job, event, task, command.casefold()))
@@ -208,40 +254,47 @@ def prepare(workflow, db, job, event, shortcuts):
 
 def guide(workflow, english=False):
     if english:
-        lines = ["**Aparecium guide**", "Open the task thread for next steps. Management commands start with /.",
-                 "**Zoom**　Send a link and choose a project. Check the name and meeting, then reply /confirm in "
-                 "that thread within 2 minutes, or /cancel. Host admission and recording permission are required.",
-                 "Use /改名 Luna to set your Zoom name, /参会名 to view it and /恢复默认名 to reset it.",
-                 "Use /会议状态 for status, /停止代听 to leave and /查看纪要 for minutes. "
-                 "After a waiting room timeout, /重试入会 explicitly authorizes another attempt.",
-                 "**Projects**　Create with /新建项目 Atlas or list with /我的项目. Send “Atlas: Note: update” or "
-                 "ask “What are the open tasks for Atlas?”. Use /取消这条 to skip a pending item."]
+        lines = ["**Aparecium guide**", "**Start here**\nOpen each task card for guidance and results. "
+                 "Use / for commands. Send notes and questions directly.",
+                 "**Projects**\nCreate “/新建项目 Atlas” or list “/我的项目”. Reply with the project number or name.",
+                 "**Zoom**\nSend the link → pick a project → check the meeting and name. "
+                 "Reply /confirm or /cancel in that thread within 2 min. Host admission and recording permission apply.\n"
+                 "Name /改名 Luna · View /参会名 · Reset /恢复默认名\n"
+                 "Status /会议状态 · Leave /停止代听 · Notes /查看纪要 · Retry /重试纪要\n"
+                 "Waiting uses credit. Alerts at entry and 3 min. After 10 min, retry with /重试入会 within 10 min.",
+                 "**Materials and queries**\nSend “Atlas: Note: update” or ask “What are the open tasks for Atlas?”"]
         if workflow.guidance.tips.get("pdf"):
             lines.append("Attach a PDF here and choose its project.")
         if workflow.thread_sync:
-            lines.append("Use /Atlas: 绑定 thread-link and mention @Aparecium 绑定 there. Check /线程状态 "
-                         "and follow the private confirmation prompt. Ask “Atlas: 线程纪要” for a summary.")
+            lines.append("**Threads**\nSend “/Atlas: 绑定 root-link”. Mention @Aparecium 绑定 there once. "
+                         "Check /线程状态. Ask “Atlas: 线程纪要” for a summary.")
     else:
-        lines = ["**Aparecium 使用指南**", "打开任务线程查看下一步。管理指令以 / 开头，材料和问题可以直接发。",
-                 "**会议代听**\n发 Zoom 链接，选项目，核对参会名和会议。2 分钟内在本线程发送「/确认代听」或「/取消」。"
-                 "主持人放行并允许录制后开始代听，纪要会发回本线程。",
-                 "发「/改名 小鹿」设置自己的 Zoom 参会名。「/参会名」查看，「/恢复默认名」重置。",
-                 "查看进度用「/会议状态」，提前离开用「/停止代听」。用「/查看纪要」或「/重试纪要」查看或重新整理。"
-                 "进入等候室和等待 3 分钟时会提醒。10 分钟超时后，原线程内发「/重试入会」即确认再次派会，仍会消耗额度。",
-                 "**项目与材料**\n「/新建项目 Atlas」创建，「/我的项目」查看。直接发「Atlas：备注内容」"
-                 "或询问「Atlas 最新进展和待办？」。发「Atlas：查看原文 关键词」查出处。",
-                 "选项目可回编号或全名，发「/取消这条」跳过。连续录入用「/接下来发的都归 Atlas」，发「/结束录入」退出。"]
+        lines = ["**Aparecium 使用指南**",
+                 "**先从这里开始**\n主窗口发起任务 → 打开标题卡 → 在线程里继续。管理指令加 /，材料和问题直接发。\n"
+                 "发「/新建项目 Atlas」或「/我的项目」。用你的项目名替换 Atlas。",
+                 "01　**会议代听**\n发 Zoom 链接 → 选项目 → 核对会议和参会名。\n"
+                 "2 分钟内在任务线程发「/确认代听」或「/取消」。主持人放行并允许录制后开始代听。\n"
+                 "- 改名「/改名 小鹿」 · 查看「/参会名」 · 重置「/恢复默认名」\n"
+                 "- 进度「/会议状态」 · 退出「/停止代听」\n"
+                 "- 看纪要「/查看纪要」 · 待复核「/重试纪要」\n"
+                 "等候消耗额度。进入时和第 3 分钟提醒。等满 10 分钟退出后，10 分钟内可在原线程发「/重试入会」。",
+                 "02　**添加材料**\n直接发「Atlas：备注内容」，或发材料后回编号或全名选项目。\n"
+                 "- 连续录入「/接下来发的都归 Atlas」→「/结束录入」\n- 跳过「/取消这条」"]
         if workflow.guidance.tips.get("pdf"):
-            lines.append("用私聊文件按钮上传 PDF，选定项目。同名上传可刷新。")
+            lines[-1] += "\n- 上传 PDF　文件按钮 → 选 PDF → 选项目。同名重传更新。"
+        lines.append("03　**查进展和原话**\n「Atlas：最新进展和待办？」\n「Atlas：查看原文 关键词」")
         if workflow.thread_sync:
-            lines.append("**同步讨论**\n发「/Atlas：绑定 线程链接」，在目标线程发「@Aparecium 绑定」。"
-                         "回私聊核对「/线程状态」，按提示发「/确认」或「/确认绑定 2」。"
-                         "发「Atlas：线程纪要」查摘要。「/暂停线程同步 2」「/继续线程同步 2」「/解绑线程 2」管理绑定。")
+            lines.append("04　**同步讨论**\n① 私聊发「/Atlas：绑定 线程链接」。\n"
+                         "② 在目标线程发「@Aparecium 绑定」，已发过可跳过。\n"
+                         "③ 私聊查「/线程状态」，核对后按提示发「/确认」或「/确认绑定 2」。\n"
+                         "- 看摘要「Atlas：线程纪要 2」\n- 管理「/暂停线程同步 2」「/继续线程同步 2」「/解绑线程 2」")
     if workflow.guidance.tips.get("workspace"):
         lines.append("Send an approved document link to import or refresh it." if english else
                      "发送已获准的材料链接导入，重发同一链接可刷新。")
     if workflow.team_views:
-        lines.append(" · ".join(name + " Atlas" for name in sorted(workflow.team_views)))
+        commands = sorted(workflow.team_views)
+        lines.append(("**Shortcuts** · Add a project name" if english else "**快捷查询**　命令后加项目名")
+                     + "\n" + " ".join(commands))
     lines.append("Type /help to view this guide again." if english else "发送 /help 可再次查看指南。")
     return "\n\n".join(lines)
 
@@ -259,6 +312,10 @@ def instructions(text):
 
 
 def delivery(workflow, db, job, payload):
+    if payload.get("note_page") or payload["text"].split("\n", 1)[0].endswith("｜会议纪要**"):
+        payload = {**payload, "text": payload["text"].replace(
+            "**待复核**　请结合原话核对，或发送「重试纪要」。",
+            "**待复核**　请结合原话核对，或发送「/重试纪要」。", 1)}
     if (payload.get("pending_event") or payload.get("retry_offer")
             or job["job_key"].startswith(("thread-review:", "thread-prompt:"))
             or (job["job_key"].startswith("reply:seatalk:") and db.execute(
@@ -275,6 +332,12 @@ def delivery(workflow, db, job, payload):
         original = _event_task(db, payload["pending_event"])
         if original:
             task = original["id"]
+    if not task and job["job_key"].startswith(("thread-bound:", "thread-review:", "thread-prompt:")):
+        task = _binding_task(db, job, workflow.binding.sender)
+        if task:
+            db.execute("INSERT INTO dm_jobs VALUES(?,?)", (job["id"], task))
+        else:
+            task = _new_task(db, job, workflow.binding.sender, workflow.binding.chat, "核对线程绑定")
     if not task:
         return payload
     row = db.execute("SELECT * FROM dm_tasks WHERE id=? AND owner=? AND chat=?",

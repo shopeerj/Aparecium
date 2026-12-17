@@ -429,8 +429,9 @@ class LiveTrialTests(unittest.TestCase):
         self.poll("host_ended")
         self.assertEqual(self.model_calls, ["items", "issues"])
         self.assertIn("试点启动安排｜会议纪要", self.messages[-1])
-        for heading in ("会议背景", "关键结论", "待确认问题", "行动项"):
-            self.assertIn(heading, self.messages[-1])
+        self.assertIn("关键结论", self.messages[-1])
+        for heading in ("会议背景", "待确认问题", "行动项", "转录中未见明确事项"):
+            self.assertNotIn(heading, self.messages[-1])
         self.assertNotRegex("\n".join(self.messages), r"(?:M|T)\d{4}")
         self.assertEqual(sum("向主持人申请录制。请主持人" in message for message in self.messages), 1)
 
@@ -623,8 +624,8 @@ class LiveTrialTests(unittest.TestCase):
         self.assertEqual(len(results),1)
         text, = results
         self.assertEqual(self.message_tags[-1],"interactive_message")
-        for part in ("01｜会议背景", "02｜关键结论", "03｜待确认问题", "04｜行动项",
-                     "预计完成时间 待确认", "项目进展暂未更新", "项目　Atlas"):
+        self.assertNotIn("预计完成时间 待确认", text)
+        for part in ("下一步", "核对试点", "项目进展暂未更新", "项目　Atlas"):
             self.assertIn(part,text)
         for part in ("项目归档", "捏造的发言", "周五", "待复核"):
             self.assertNotIn(part,text)
@@ -647,7 +648,7 @@ class LiveTrialTests(unittest.TestCase):
         self.send("retry", "重试纪要")
         self.drain()
         self.assertEqual(len(self.messages)-before,1)
-        self.assertIn("01｜会议背景",self.messages[-1])
+        self.assertIn("关键结论",self.messages[-1])
         self.assertIn("项目　Atlas",self.messages[-1])
         with worker.workflow_store.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM project_sources WHERE state='indexed'").fetchone()[0],2)
@@ -821,6 +822,63 @@ class LiveTrialTests(unittest.TestCase):
         self.send(event_id, text, owner=owner, sent=int(time.time()) if sent is None else sent, thread=root)
         self.drain()
         return self.targets[-1]
+
+    def test_task_non_meeting_requests_have_one_card_and_stay_scoped(self):
+        self.task_team(multi_thread=True)
+        roots = set()
+        for text in ("/新建项目 Atlas", "Atlas：备注：试点今天开始", "Atlas：最新进展？",
+                     "Atlas：查看原文 试点", "Atlas：有哪些待办？", "/线程状态", "/项目简报 Atlas"):
+            if text.startswith("/项目简报") and "/项目简报" not in self.service.primary.workflow.team_views:
+                continue
+            n = len(self.targets)
+            root = self.task_message(text)
+            self.assertTrue(root, text)
+            self.assertNotIn(root, roots)
+            roots.add(root)
+            self.assertEqual(self.targets[n], None)
+            self.assertEqual(set(self.targets[n+1:]), {root}, text)
+        self.assertEqual(root, self.task_message("Atlas：最新进展？", root))
+        self.assertIsNone(self.task_message("/help"))
+        self.assertEqual(self.message_tags[-1], "interactive_message")
+        self.assertIn("先从这里开始", self.messages[-1])
+
+    def test_task_pdf_selection_and_read_receipt_keep_same_root(self):
+        self.task_team(file_transport=lambda *args: (200, b"%PDF-bad"))
+        self.task_message("/新建项目 Atlas")
+        self.service.primary.receive_file("pdf-task", APP.employee_code, {
+            "filename": "atlas.pdf", "content": "https://openapi.seatalk.io/messaging/v2/file/file123"})
+        self.drain()
+        root = self.targets[-1]
+        self.assertTrue(root)
+        self.assertIn("PDF 导入", self.messages[-2])
+        n = len(self.targets)
+        self.task_message("1", root)
+        self.assertEqual(set(self.targets[n:]), {root})
+
+    def test_task_late_binding_callback_and_minutes_return_to_their_own_cards(self):
+        from mtgbuddy.thread_replay import message, MENTION, REPLY
+        self.task_team(multi_thread=True)
+        self.task_message("/新建项目 Atlas")
+        task = self.task_message("/Atlas：绑定 https://link.seatalk.io/message/open?message_id=sample123")
+        other = self.task_message("Atlas：最新进展？")
+        now = int(time.time())
+        def callback(kind, mid, text, sent):
+            event = {"group_id": "fixture", "message": message(
+                mid, text, sent, thread="callback123", employee=APP.employee_code)}
+            self.assertTrue(self.service.primary.receive_group_event(kind, sent, event)[2])
+            self.drain()
+        callback(MENTION, "mention1", "绑定", now)
+        self.assertEqual(task, self.targets[-1])
+        self.assertIn("/确认", self.messages[-1])
+        self.task_message("/确认绑定 1", other)
+        self.assertIn("原任务线程", self.messages[-1])
+        self.assertEqual(task, self.task_message("/确认绑定 1", task))
+        callback(REPLY, "reply1", "试点今天开始", now+3)
+        n = len(self.targets)
+        digest = self.task_message("Atlas：线程纪要")
+        self.assertNotIn(digest, (None, task, other))
+        self.assertEqual(set(self.targets[n+1:]), {digest})
+        self.assertIn("｜线程纪要", self.messages[-1])
 
     def test_task_confirm_only_in_original_thread_by_owner_and_once(self):
         self.task_team()
