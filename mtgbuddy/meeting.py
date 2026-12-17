@@ -282,6 +282,17 @@ class MeetingWorkflow:
             payload["quote_scope"] = quote_scope
         if card_title:
             payload["card_title"] = card_title
+        if text.startswith(("**SeaTalk 线程列表**", "**线程状态**", "请选择一条线程，")) and len(text) > 1400:
+            pages = [""]
+            for block in text.split("\n\n"):
+                if len(pages[-1]) + len(block) + 2 > 1400:
+                    pages.append("")
+                pages[-1] = (pages[-1] + "\n\n" + block).strip()
+            for i, page in enumerate(pages):
+                # Confirmation requires delivery of the last page containing the question.
+                key = f"reply:{job['job_key']}" if i == len(pages)-1 else f"thread-list:{job['id']}:{i}"
+                enqueue(db, key, "send", meeting_id, dict(payload, text=page))
+            return
         enqueue(db, f"reply:{job['job_key']}", "send", meeting_id, payload)
         invitations.bind_offer(db, f"reply:{job['job_key']}")
 

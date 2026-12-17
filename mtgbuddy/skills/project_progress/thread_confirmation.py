@@ -6,6 +6,8 @@ from ...storage import enqueue, trace
 from ..meeting_notes import detail_text
 from .threads import _link
 
+# Persist the offered choice even if other registrations disappear before the reply.
+_NUMBERED, _BARE_ALLOWED, _EXPLICIT_ONLY = range(3)
 WINDOW = 600
 RETENTION = 7 * 86400
 _CHOICE = re.compile(r"确认绑定(?:线程)?(?:\s+([1-9][0-9]{0,11}))?")
@@ -57,11 +59,12 @@ def _save(db, owner, group, callback, mid, sent, rows):
 def _options(registry, db):
     now = int(registry.clock())
     return db.execute(
-        """SELECT b.slot,b.thread_id,b.binding_key,p.name,r.group_id,r.callback_id,r.message_id,
+        """SELECT b.slot,b.project_id,n.local_number,b.thread_id,b.binding_key,p.name,r.group_id,r.callback_id,r.message_id,
                   r.sent_at,r.prompt_key,r.prompt_at,r.prompt_name,r.short_reply
            FROM project_thread_review r
            JOIN project_thread_proof v USING(owner,group_id,callback_id,message_id)
            JOIN project_thread_binding b ON b.owner=r.owner AND b.binding_key=r.binding_key AND b.project_id=r.project_id
+           JOIN project_thread_number n ON n.binding_key=b.binding_key AND n.owner=b.owner AND n.project_id=b.project_id
            JOIN projects p ON p.owner=b.owner AND p.id=b.project_id
            WHERE r.owner=? AND b.state='pending' AND b.since<=r.sent_at AND r.sent_at BETWEEN ? AND ?
              AND b.thread_id IS NOT ? AND b.thread_id<>r.callback_id AND b.thread_id<>r.message_id
@@ -90,25 +93,26 @@ def prompt(registry, db, key, *, slots=None, listed=False):
     db.execute("UPDATE project_thread_review SET prompt_at=NULL,prompt_key=NULL WHERE owner=?", (registry.owner,))
     if _ambiguous(rows):
         return _EXPLICIT
-    short = len(rows) == 1 and not _busy(db, registry.owner)
+    if len({r["project_id"] for r in visible}) > 1:
+        return "多个项目等待确认。请先发送「/项目名：线程状态」核对对应链接，再确认绑定。"
+    mode = _NUMBERED
+    if len(visible) == 1:
+        mode = _EXPLICIT_ONLY if _busy(db, registry.owner) else _BARE_ALLOWED
     db.executemany(
         """UPDATE project_thread_review SET prompt_at=?,prompt_key=?,prompt_name=?,short_reply=?
            WHERE owner=? AND binding_key=?""",
-        [(int(registry.clock()), key, r["name"], short, registry.owner, r["binding_key"]) for r in visible],
+        [(int(registry.clock()), key, r["name"], mode, registry.owner, r["binding_key"]) for r in visible],
     )
     if len(visible) == 1:
         r = visible[0]
-        choice = "确认" if short else f"确认绑定 {r['slot']}"
-        link = "" if listed else f"{_link(r['thread_id'])}\n\n"
+        choice = "确认" if mode == _BARE_ALLOWED else "确认绑定"
         return (f"**要把你提及我的讨论同步到「{detail_text(r['name'])}」吗？**\n\n"
-                f"请核对第 {r['slot']} 条的根消息链接。\n\n{link}"
+                f"请核对根消息链接。\n{_link(r['thread_id'])}\n\n"
                 f"如果是同一条讨论，请在 10 分钟内回复「{choice}」。只同步确认后的新回复。")
-    if listed:
-        numbers = "、".join(str(r["slot"]) for r in visible)
-        return f"请核对第 {numbers} 条链接，在 10 分钟内回复「确认绑定 序号」，例如「确认绑定 {visible[0]['slot']}」。"
-    options = "\n\n".join(f"{r['slot']}. {detail_text(r['name'])}\n{_link(r['thread_id'])}" for r in visible)
-    return ("**你提及我的讨论对应哪条登记？**\n\n" + options +
-            f"\n\n请核对链接，在 10 分钟内回复「确认绑定 序号」，例如「确认绑定 {visible[0]['slot']}」。")
+    options = "" if listed else "\n\n".join(
+        f"{r['local_number']}. {_link(r['thread_id'])}" for r in visible)
+    return (f"**请核对「{detail_text(visible[0]['name'])}」的待确认链接**\n\n" + options +
+            f"\n\n在 10 分钟内回复「确认绑定 序号」，例如「确认绑定 {visible[0]['local_number']}」。")
 
 
 def request(registry, db, group, callback, mid, sent):
@@ -137,8 +141,6 @@ def answer(registry, db, job, text, *, dm_task=None):
     choice = _CHOICE.fullmatch(text)
     if not bare and not choice:
         return None
-    if choice and not choice[1]:
-        return _REVIEW
     owner = registry.owner
     rows = _options(registry, db)
     if not rows:
@@ -147,8 +149,11 @@ def answer(registry, db, job, text, *, dm_task=None):
         return _EXPLICIT
     if bare and _busy(db, owner):
         return _REVIEW
+    rows = [r for r in rows if r["prompt_key"]]
+    if len({r["project_id"] for r in rows}) > 1:
+        return _REVIEW
     if choice and choice[1]:
-        rows = [r for r in rows if r["slot"] == int(choice[1])]
+        rows = [r for r in rows if r["local_number"] == int(choice[1])]
     if len(rows) != 1:
         return _REVIEW
     row = rows[0]
@@ -162,12 +167,14 @@ def answer(registry, db, job, text, *, dm_task=None):
             "SELECT 1 FROM dm_jobs WHERE job=? AND task=?", (delivery["id"], dm_task)).fetchone():
         return "请回到核对链接的原任务线程确认，或在私聊发「/线程状态」重新核对。"
     now = int(registry.clock())
-    if row["prompt_name"] != row["name"] or (bare and not row["short_reply"]):
+    if row["prompt_name"] != row["name"] or (bare and row["short_reply"] != _BARE_ALLOWED):
         return _REVIEW
     if row["prompt_at"] is None:
         # A pre-upgrade mismatch warning did not ask for a generic yes.
-        if bare or not row["prompt_key"].startswith("thread-prompt:"):
+        if bare or not choice[1] or row["local_number"] != row["slot"] or not row["prompt_key"].startswith("thread-prompt:"):
             return _REVIEW
+    elif choice and not choice[1] and row["short_reply"] == _NUMBERED:
+        return _REVIEW
     elif not 0 <= now - row["prompt_at"] <= WINDOW:
         return _REVIEW
     if bare and db.execute(

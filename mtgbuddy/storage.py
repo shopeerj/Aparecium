@@ -46,6 +46,13 @@ _THREAD_TABLES = {
 }
 
 
+def number_thread(db, owner, project_id, binding_key):
+    # A retired number must never select a different binding after unlink/rebind.
+    db.execute("""INSERT INTO project_thread_number
+                  SELECT ?,?,?,COALESCE(MAX(local_number),0)+1 FROM project_thread_number
+                  WHERE owner=? AND project_id=?""", (owner, project_id, binding_key, owner, project_id))
+
+
 def _upgrade_threads(db):
     # Keep the original source keys, timestamps and offers in one write transaction.
     for table, ddl in _THREAD_TABLES.items():
@@ -57,9 +64,26 @@ def _upgrade_threads(db):
         db.execute(ddl)
         db.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM {table}_legacy")
         db.execute(f"DROP TABLE {table}_legacy")
+    missing = db.execute(
+        """SELECT b.owner,b.project_id,b.binding_key FROM project_thread_binding b
+           LEFT JOIN project_thread_number n USING(owner,project_id,binding_key)
+           WHERE n.local_number IS NULL ORDER BY b.slot"""
+    ).fetchall()
+    for row in missing:
+        number_thread(db, *row)
+    # Existing prompts offered account-wide numbers. Keep the proof, request a fresh choice.
+    if missing:
+        db.execute("""UPDATE project_thread_review SET prompt_at=NULL,prompt_key=NULL,short_reply=0
+                      WHERE prompt_at IS NOT NULL""")
 
 
 SCHEMA = ";\n".join(_THREAD_TABLES.values()) + ";\n" + """
+CREATE TABLE IF NOT EXISTS project_thread_number (
+    owner TEXT NOT NULL, project_id TEXT NOT NULL, binding_key TEXT NOT NULL,
+    local_number INTEGER NOT NULL CHECK(local_number>0),
+    PRIMARY KEY(owner,project_id,binding_key),
+    UNIQUE(owner,project_id,local_number)
+);
 CREATE TABLE IF NOT EXISTS settings (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL

@@ -142,7 +142,7 @@ def _is_control(text, content, choices, waiting):
     command = projects._project_command(text)
     if (command in _CONTROLS or _RESERVED.match(command) or content in _CONTROLS
             or _RESERVED.match(content) or projects._THREAD_MINUTES.fullmatch(content)
-            or projects._THREAD_CONTROL.fullmatch(content)
+            or projects._THREAD_LIST.fullmatch(content) or projects._THREAD_CONTROL.fullmatch(content)
             or re.fullmatch(r"#?[0-9]{1,4}", projects._key(text))):
         return True
     if waiting and projects._matches(choices, text):
@@ -411,9 +411,8 @@ def _english_tips(workflow, *, overview=False):
     if workflow.thread_sync and workflow.thread_sync.multi:
         tips["thread"] = ("Send “Atlas: 绑定 root-link” or “绑定 root-link” and choose a project. "
                           "Mention “@Aparecium 绑定” there. If prompted, check the link and reply “确认” in private. "
-                          "Already mentioned me? Send “线程状态” and follow the prompt, e.g. “确认绑定 2”. "
-                          "Use “线程状态” to list threads, “Atlas: 线程纪要 2” for a summary, "
-                          "and “暂停线程同步 2”, “继续线程同步 2” or “解绑线程 2” to manage one thread. "
+                          "Check “Atlas: 线程列表” for links and “Atlas: 线程纪要” for a summary. "
+                          "Choose a number only when the project has multiple threads. "
                           "Summaries cover new text replies received after syncing starts, excluding binding commands.")
     if workflow.task_mode:
         from .private_tasks import instructions
@@ -446,8 +445,8 @@ def english_guide(workflow):
         tips["project"] += " Pick by number or name. Skip with “取消这条”."
     if workflow.thread_sync and workflow.thread_sync.multi:
         tips["thread"] = ("Send “Atlas: 绑定 root-link”. Mention @Aparecium 绑定 there once. "
-                          "Check “线程状态” and confirm in private with “确认” or “确认绑定 2”. "
-                          "Use “Atlas: 线程纪要 2” for new replies, “暂停线程同步 2”, “继续线程同步 2” or “解绑线程 2”.")
+                          "Check “线程状态” and confirm as prompted. "
+                          "Use “Atlas: 线程列表” for links or “Atlas: 线程纪要” for new replies.")
     labels = {"meeting": "Zoom", "project": "Projects", "query": "Progress", "pdf": "PDF",
               "workspace": "Documents", "thread": "Threads", "group": "Groups", "views": "Shortcuts"}
     if sum(map(len, tips.values())) > 850:
@@ -457,7 +456,7 @@ def english_guide(workflow):
             tips["query"] = "Ask “What are the open tasks for Atlas?”"
         if "thread" in tips and workflow.thread_sync.multi:
             tips["thread"] = ("Send “Atlas: 绑定 root-link”, mention @Aparecium 绑定 there, then check “线程状态”. "
-                              "Confirm with “确认绑定 2”. Ask “Atlas: 线程纪要 2”.")
+                              "Ask “Atlas: 线程列表” for links or “Atlas: 线程纪要” for a summary.")
     sections = [f"**{label}**\n{tips[key]}" for key, label in labels.items() if key in tips]
     return "\n\n".join(["**Aparecium guide**", *sections, "Type /help to see this guide again."])
 

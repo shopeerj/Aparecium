@@ -955,6 +955,49 @@ class LiveTrialTests(unittest.TestCase):
         self.task_message("1", root)
         self.assertEqual(set(self.targets[n:]), {root})
 
+    def test_scoped_thread_directory_is_local_and_keeps_pending_invitation(self):
+        from mtgbuddy.skills.project_progress.threads import _link
+        self.task_team(private_intent=True, multi_thread=True)
+        workflow = self.service.primary.workflow
+        self.task_message("/新建项目 Other")
+        self.task_message("/新建项目 Atlas Demo")
+        self.task_message("/Other：绑定 " + _link("unrelated"))
+        link = _link("first_topic")
+        self.task_message("/Atlas Demo：绑定 " + link)
+        invitation = self.task_message(URL)
+        with patch.object(workflow.intent_model, "classify_private", side_effect=AssertionError("read only")) as classify:
+            for query in ("Atlas Demo：线程列表", "Atlas Demo：绑定了哪些线程？", "/线程列表 Atlas Demo",
+                          "/Atlas Demo：线程列表"):
+                root = self.task_message(query)
+                self.assertNotIn(root, (None, invitation))
+                self.assertIn(link, self.messages[-1])
+                self.assertNotRegex(self.messages[-1], r"unrelated|\d+\. |线程纪要 \d+")
+            self.task_message("Missing：线程列表")
+            self.assertNotIn(link, self.messages[-1])
+            classify.assert_not_called()
+        with workflow.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM project_pending").fetchone()[0], 1)
+        self.assertFalse(self.dispatched_names)
+        self.task_message("/help")
+        self.assertIn("线程列表", self.messages[-1])
+        self.assertNotIn("线程纪要 2", self.messages[-1])
+
+    def test_many_thread_links_are_delivered_once_in_same_task(self):
+        from mtgbuddy.skills.project_progress.threads import _link
+        self.task_team(multi_thread=True)
+        self.task_message("/新建项目 Atlas")
+        links = [_link(str(i) + "z"*115) for i in range(13)]
+        for link in links:
+            self.task_message("/Atlas：绑定 " + link)
+        start = len(self.targets)
+        root = self.task_message("Atlas：线程列表")
+        self.assertGreater(len(self.targets)-start, 2)
+        self.assertEqual(set(self.targets[start+1:]), {root})
+        pages = self.messages[start+1:]
+        self.assertTrue(all(len(page) <= 1400 for page in pages))
+        for link in links:
+            self.assertEqual("".join(pages).count(link), 1)
+
     def test_task_late_binding_callback_and_minutes_return_to_their_own_cards(self):
         from mtgbuddy.thread_replay import message, MENTION, REPLY
         self.task_team(multi_thread=True)

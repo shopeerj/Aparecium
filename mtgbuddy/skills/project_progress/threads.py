@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ...seatalk import RESOURCE_ID, SeaTalkError
-from ...storage import encode, enqueue, trace
+from ...storage import encode, enqueue, number_thread, trace
 from ..meeting_notes import detail_text
 from . import _THREAD_BIND as _BIND, _matches
 from .tracker import _text
@@ -181,6 +181,7 @@ class ThreadSync:
                 (self.owner, project["id"], secrets.token_hex(16), self.thread_id, now),
             )
             binding = _binding(db, self.owner, self.thread_id)
+            number_thread(db, self.owner, project["id"], binding["binding_key"])
         offer = db.execute(
             "SELECT * FROM project_thread_offer WHERE owner=? AND thread_id=?", (self.owner, self.thread_id),
         ).fetchone()
@@ -406,8 +407,6 @@ class ThreadSync:
             "url": "" if binding["mention_only"] and not reply_share_id else _link(link_id), "text": _text(body),
             "thread_root_link": link_id == self.thread_id,
         }
-        if self.dynamic:
-            entry["anchor"] = f"第 {binding['slot']} 条" + (" · 已编辑" if entry["anchor"] else "")
         db.execute(
             """INSERT INTO project_sources(project_id,source_key,version,state,evidence,statements)
                VALUES (?, ?, ?, 'indexed', ?, '[]')""",

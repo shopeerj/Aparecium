@@ -62,6 +62,8 @@ def _at(entry):
 def _source(entry):
     anchor = f" · {entry['anchor']}" if entry["anchor"] else ""
     if entry["kind"] == "thread":
+        # Old snapshots may contain an account-wide slot. Keep only the edit marker.
+        anchor = " · 已编辑" if entry["anchor"].endswith("已编辑") else ""
         sent = _timestamp(entry["at"]).astimezone(_LOCAL)
         return f"{sent:%Y-%m-%d %H:%M:%S}（北京时间） · {detail_text(entry['speaker'])} · SeaTalk 线程{anchor}"
     if entry["kind"] == "group":

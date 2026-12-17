@@ -53,7 +53,11 @@ _HISTORY_QUERY = re.compile(
     r"[？?。]?$"
 )
 _THREAD_MINUTES = re.compile(r"^(?:线程纪要|(?:查看|生成|整理)线程纪要|总结(?:当前|这条)?线程)(?:\s+(\S+))?[？?。]?$")
-_THREAD_CONTROL = re.compile(r"(线程状态|暂停线程同步|继续线程同步|解绑线程|补同步线程)(?:\s+(\S+))?")
+_THREAD_LIST = re.compile(
+    r"(?:(?:查看|列出)?(?:已绑定的?|绑定的?|所有|全部)?线程列表|"
+    r"(?:已绑定|绑定了|已绑定了)?(?:哪些|有哪些|哪几条)线程|(?:查看|列出)(?:所有|已绑定的?)线程)[？?。]?"
+)
+_THREAD_CONTROL = re.compile(r"(线程列表|线程状态|暂停线程同步|继续线程同步|解绑线程|补同步线程)(?:\s+(\S+))?")
 _THREAD_BIND = re.compile(r"绑定(?:线程)?(?:\s*[：:+＋]?\s*(https?://\S+))?")
 _GROUP_BIND = re.compile(r"绑定群聊(?:\s+(.+))?")
 
@@ -210,7 +214,7 @@ def _scoped_input(text, projects):
         return explicit[1], explicit[2]
     prefix = re.fullmatch(r"([^:：]+)[:：]\s*(.+)", text, re.DOTALL)
     if prefix and (_matches(projects, prefix[1]) or _THREAD_BIND.fullmatch(prefix[2])
-                   or _THREAD_CONTROL.fullmatch(prefix[2]) or _THREAD_MINUTES.fullmatch(prefix[2])):
+                   or _THREAD_LIST.fullmatch(prefix[2]) or _THREAD_CONTROL.fullmatch(prefix[2]) or _THREAD_MINUTES.fullmatch(prefix[2])):
         return prefix[1], prefix[2]
     parts = text.split(None, 1)
     if len(parts) == 2:
@@ -434,6 +438,11 @@ def route(db, event, text, zoom_urls, *, check_meeting, research_enabled=False, 
             "SELECT 1 FROM project_pending WHERE owner=? AND chat=? AND content=?", (owner, chat, content),
         ).fetchone():
             return choices(message="已收到这条绑定请求。请先为当前消息选择项目。")
+    if _THREAD_LIST.fullmatch(content) and thread_sync and thread_sync.multi:
+        matches = _matches(projects, scope) if scope else []
+        if scope and len(matches) != 1:
+            return "请用完整项目名查看线程列表。"
+        return thread_sync.directory(db, matches[0] if scope else None)
     if scope and _THREAD_CONTROL.fullmatch(content) and len(_matches(projects, scope)) != 1:
         return "请核对项目全名。发送「线程状态」可查看已绑定的项目和线程。"
     if not group_sync and _GROUP_BIND.fullmatch(content):
