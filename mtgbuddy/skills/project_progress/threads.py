@@ -372,12 +372,30 @@ class ThreadSync:
         version = edited if _epoch(edited) and edited > sent else sent
         key = _source_prefix(binding) + mid
         previous = db.execute(
-            "SELECT MAX(version) FROM project_sources WHERE project_id=? AND source_key=?",
-            (binding["project_id"], key),
-        ).fetchone()[0]
-        if previous is not None and version <= previous:
-            return False
+            """SELECT version,state,evidence FROM project_sources WHERE project_id=? AND source_key=?
+               ORDER BY version DESC LIMIT 1""", (binding["project_id"], key),
+        ).fetchone()
         speaker = _speaker(sender, self.owner)
+        if previous and version <= previous["version"]:
+            # A verified redelivery may supply missing attribution, never rewrite a message.
+            if (version != previous["version"] or previous["state"] != "indexed"
+                    or speaker in ("我", "发言者待核对")):
+                return False
+            evidence = json.loads(previous["evidence"])
+            old = evidence["message"]
+            if (old.get("speaker") != "发言者待核对" or old.get("kind") != "thread"
+                    or old.get("at") != datetime.fromtimestamp(sent, timezone.utc).isoformat()
+                    or body != old.get("text") or body != _text(body)):
+                return False
+            old["speaker"] = speaker
+            changed = db.execute(
+                """UPDATE project_sources SET evidence=? WHERE project_id=? AND source_key=?
+                   AND version=? AND evidence=? AND state='indexed'""",
+                (encode(evidence), binding["project_id"], key, version, previous["evidence"]),
+            ).rowcount
+            if changed:
+                trace(db, None, "seatalk_thread", "pass", "message_author_restored")
+            return bool(changed)
         if isinstance(reply_share_id, str) and RESOURCE_ID.fullmatch(reply_share_id):
             link_id = reply_share_id
         else:

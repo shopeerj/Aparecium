@@ -146,7 +146,7 @@ def _digest(name, rows, total, records, state):
                 text += "（" + " · ".join(fields) + "）"
         when = _local(origin).strftime("%H:%M" if same_day else "%m/%d %H:%M")
         source = f"{detail_text(author)} · {when}" if author else when
-        groups[section].append(f"- {prefix}{text}　· {source}")
+        groups[section].append(f"- {source}　{prefix}{text}")
         used.append(origin)
 
     for topic, (decision, positions) in _decisions(records).items():
@@ -195,6 +195,8 @@ def _digest(name, rows, total, records, state):
         lines.append("部分内容未展开，请查原文。")
     if not used:
         lines.append("暂未找到有原文支持的讨论要点。")
+    if any(not e.get("speaker") or e["speaker"] in ("发言者待核对", "发言者", "同事", "未知") for e in used):
+        lines.append("仅标时间的消息缺少作者信息，可按时间在原线程核对。")
     sources = [entry for entry in used if re.fullmatch(
         r"https://link\.seatalk\.io/message/open\?message(?:_|%5F)id=[\w%=-]+", entry.get("url") or "", re.ASCII
     )]
