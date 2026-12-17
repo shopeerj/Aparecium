@@ -14,7 +14,7 @@ def guide_section(*, projects, resident, shared=False):
     lines = [
         invite,
         "主持人放行并允许录制后代听，会后自动整理纪要，私聊回传" + ("并归档。" if projects else "。"),
-        "- 查进度「会议状态」 · 退出「停止代听」",
+        "- 查进度「会议状态」 · 退出「停止代听」" + ("，有转录时发片段纪要。" if resident or shared else ""),
         "- 看结果「查看纪要」 · 翻页「/会议 纪要 第2页」",
         "- 「待确认」看对应条目。「待复核」可发「重试纪要」。",
     ]
@@ -288,8 +288,11 @@ def _brief(note, title, ended_at):
         header.append("项目　" + detail_text(archive["project"]))
     if ended_at:
         end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
-        header.append(end.strftime("%m/%d %H:%M（北京时间）"))
-    if note.get("limited_recording"):
+        label = "代听截止 " if note.get("early_exit") else "结束时间 "
+        header.append(label + end.strftime("%m/%d %H:%M（北京时间）"))
+    if note.get("early_exit"):
+        header.append("仅整理代听期间的发言，未覆盖后续讨论。")
+    elif note.get("limited_recording"):
         header.append("仅整理已录制片段。")
     if note["quality"] != "reviewed":
         header.append("**待复核**　请结合原话核对，或发送「重试纪要」。")
@@ -333,8 +336,11 @@ def _brief(note, title, ended_at):
 
 
 def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -> list[str]:
+    early = note.get("early_exit")
+    scope = "**覆盖范围**　仅整理代听期间的发言，未覆盖后续讨论。" if early else ""
     if note["quality"] == "needs_review" and not note["items"]:
-        return ["**会议纪要待复核**\n\n本场转录已保存，纪要暂时未通过核对。\n\n"
+        return ["**会议纪要待复核**\n\n" + (scope + "\n\n" if early else "") +
+                "本场转录已保存，纪要暂时未通过核对。\n\n"
                 "发送「重试纪要」，我会用本场转录重新整理。"]
     topic = detail_text(note.get("title", "")).removesuffix("会议纪要").strip(" ｜|-—")
     title = f"**{topic}｜会议纪要**" if topic else "**Zoom 会议纪要**"
@@ -347,11 +353,14 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     if archive:
         name = detail_text(archive["project"])
         lines.append(f"项目　{name}" if archive["indexed"] else f"项目　{name}（原文已保存，项目进展暂未更新）")
-    if note.get("limited_recording"):
+    if early:
+        lines.append(scope)
+    elif note.get("limited_recording"):
         lines.append("**覆盖范围**　仅整理已录制片段。")
     if ended_at:
         end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
-        lines.append(f"结束时间 {end:%Y-%m-%d %H:%M}（北京时间）")
+        label = "代听截止" if early else "结束时间"
+        lines.append(f"{label} {end:%Y-%m-%d %H:%M}（北京时间）")
     speakers = dict.fromkeys(
         detail_text(name) for segment in segments
         if (name := private_text(segment["speaker"])) and not _ANONYMOUS_SPEAKER.fullmatch(name)
@@ -398,7 +407,7 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     result = ["\n".join(lines)]
     for block in blocks:
         if len(result[-1]) + len(block) + 1 > target_chars and len(result[-1]) > len(title):
-            result.append(title)
+            result.append(title + ("\n" + scope if early else ""))
         result[-1] += "\n" + block
     if len(result) == 1:
         return result

@@ -367,7 +367,7 @@ def _english_tips(workflow, *, overview=False):
 def english_guide(workflow):
     tips = _english_tips(workflow)
     if "meeting" in tips:
-        tips["meeting"] += "\nStatus “会议状态” · Leave “停止代听” · Notes “查看纪要” · Retry “重试纪要”"
+        tips["meeting"] += "\nStatus “会议状态” · Leave “停止代听” (partial notes if transcribed) · Notes “查看纪要” · Retry “重试纪要”"
         if workflow.binding.team_credit:
             tips["meeting"] += ("\nWaiting uses team credit. Alerts at entry and 3 min. After the 10 min timeout, "
                                 "send “retry join” within 10 min.")

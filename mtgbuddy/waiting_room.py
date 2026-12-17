@@ -59,7 +59,7 @@ def observe(workflow, meeting, changes):
 
 def eligible(workflow, meeting):
     return bool(workflow.binding.team_credit and meeting and meeting["bot_id"] and not meeting["closed"]
-                and not meeting["problem"] and not meeting["admitted"] and not meeting["recording_id"]
+                and not meeting["leave_requested"] and not meeting["problem"] and not meeting["admitted"] and not meeting["recording_id"]
                 and not meeting["end_reason"] and meeting["sender"] == workflow.binding.sender
                 and meeting["chat"] == workflow.binding.chat)
 
