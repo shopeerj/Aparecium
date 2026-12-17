@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
 
-from . import invitations, private_intent, team_skills, waiting_room
+from . import invitations, private_intent, private_tasks, team_skills, waiting_room
 from .private_guidance import Advice, PrivateGuidance
 from .recall import RecallApproval, RoomUnavailable, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
@@ -60,7 +60,10 @@ def note_job_key(stage, meeting, step):
 class MeetingWorkflow:
     def __init__(self, store: Store, services, binding: Binding, notes=None, *, projects=False, project_research=None,
                  project_tracker=None, workspace_import=None, thread_sync=None, group_sync=None, show_meeting_help=False,
-                 intent_model=None):
+                 intent_model=None, task_mode=False):
+        self.task_mode = task_mode
+        if task_mode:
+            private_tasks.setup(store)
         self.store = store
         self.services = services
         self.binding = binding
@@ -110,6 +113,8 @@ class MeetingWorkflow:
             meeting_tip = "发 Zoom 链接，再选项目。主持人允许录制后，我会代听并整理纪要。"
         elif show_meeting_help:
             meeting_tip = "先登记本场代听授权，再发 Zoom 链接。我会在会后发回纪要。"
+        if task_mode:
+            meeting_tip = "发 Zoom 链接后选项目，在任务线程发「/确认代听」。主持人放行并允许录制后开始代听。"
         self.guidance = PrivateGuidance(
             meeting=meeting_tip if can_meet else None, projects=projects, pdf=pdf, workspace=workspace,
             queries=bool(project_research or project_tracker),
@@ -120,6 +125,11 @@ class MeetingWorkflow:
             f"**{PRIVATE_GUIDE_TITLE}**", *(f"**{title}**\n{body}" for title, body in sections),
             "发送「/help」可以再次查看完整指南。",
         ])
+
+        if task_mode:
+            self.guide = private_tasks.guide(self)
+            for key, (title, tip) in self.guidance.tips.items():
+                self.guidance.tips[key] = (title, private_tasks.instructions(tip))
 
     def step(self) -> bool:
         if private_intent.process(self):
@@ -162,7 +172,10 @@ class MeetingWorkflow:
             }
             started = time.monotonic_ns()
             try:
+                before = private_tasks.watermark(db) if self.task_mode else None
                 state = handlers[job["kind"]](db, job, json.loads(job["payload"])) or "done"
+                if self.task_mode:
+                    private_tasks.inherit(db, job, before)
             except _NotesPending:
                 # The durable job stays queued. Re-check permission, revision and
                 # transcript on resume, including after a process restart.
@@ -259,7 +272,8 @@ class MeetingWorkflow:
 
     def _advise(self, db, job, event, advice):
         trace(db, None, "private_guidance", "pass", advice.intent, cost=0)
-        self._reply(db, job, event, advice.text, card_title=advice.title)
+        text = private_tasks.instructions(advice.text) if self.task_mode else advice.text
+        self._reply(db, job, event, text, card_title=advice.title)
 
     def _command(self, db, job, event):
         if (
@@ -268,17 +282,23 @@ class MeetingWorkflow:
         ):
             trace(db, None, "seatalk_binding", "fail", "unbound_sender_or_chat")
             return
+        if self.task_mode:
+            event = private_tasks.prepare(self, db, job, event, PRIVATE_SHORTCUTS)
+            if event is None:
+                return
         if (not event.get("pdf") and "thread_project" not in event
                 and event["text"].strip().casefold() in waiting_room.COMMANDS):
             return waiting_room.retry(self, db, job, event)
         ticket = invitations.take_choice(db, self.binding)
         if (self.thread_sync and self.thread_sync.multi and not event.get("pdf")
                 and "thread_project" not in event and job["job_key"] == "seatalk:" + event["id"]):
-            answer = thread_confirmation.answer(self.thread_sync, db, job, event["text"].strip())
+            task = private_tasks.task_for(db, job) if self.task_mode and event.get("dm_thread") else None
+            answer = thread_confirmation.answer(self.thread_sync, db, job, event["text"].strip(), dm_task=task)
             if answer is not None:
                 self._reply(db, job, event, answer)
                 return
-        confirmation = invitations.take_confirmation(db, self.binding, event["text"].strip(), selecting=bool(ticket))
+        confirmation = None if self.task_mode else invitations.take_confirmation(
+            db, self.binding, event["text"].strip(), selecting=bool(ticket))
         if confirmation is not None:
             if isinstance(confirmation, str):
                 self._reply(db, job, event, confirmation)
@@ -300,7 +320,8 @@ class MeetingWorkflow:
             return
         if command in ("/help", "/会议", "/会议 帮助"):
             if self.intent_model and private_intent.language(db, event) == "en":
-                self._reply(db, job, event, private_intent.english_guide(self), card_title="Aparecium guide")
+                guide = private_tasks.guide(self, True) if self.task_mode else private_intent.english_guide(self)
+                self._reply(db, job, event, guide, card_title="Aparecium guide")
                 return
             self._reply(db, job, event, self.guide, card_title=PRIVATE_GUIDE_TITLE)
             return
@@ -338,7 +359,7 @@ class MeetingWorkflow:
                     trace(db, None, "zoom_intake", "warn", "invalid_fields", cost=0)
                     self._reply(db, job, event, str(error))
                     return
-                if not invitation and private_intent.intercept(self, db, job, event):
+                if not invitation and not event.get("management") and private_intent.intercept(self, db, job, event):
                     return
                 result = route_project(db, event, command, self.binding.zoom_urls,
                                        check_meeting=self._meeting_target,
@@ -364,7 +385,14 @@ class MeetingWorkflow:
                 self._reply(db, job, event, "请发一条获准的 Zoom 参会链接，或输入 /help 查看用法。")
             return
         action, raw_id, legacy_page, page_text = match.groups()
-        if raw_id:
+        if self.task_mode and event.get("dm_thread"):
+            task = private_tasks.task_for(db, job)
+            meeting = db.execute("""SELECT m.* FROM meetings m JOIN jobs j ON j.job_key='dispatch:'||m.id
+                                    JOIN dm_jobs d ON j.id=d.job WHERE d.task=? ORDER BY m.id DESC LIMIT 1""",
+                                 (task,)).fetchone()
+            if raw_id and meeting and int(raw_id) != meeting["id"]:
+                meeting = None
+        elif raw_id:
             meeting = self._meeting(db, int(raw_id))
         else:
             meeting = db.execute(
@@ -550,7 +578,8 @@ class MeetingWorkflow:
                 return "这场会议需要重新登记代听授权。确认后可重新发送本场 Zoom 链接。"
         return None
 
-    def _accept_meeting(self, db, job, event, url, *, project_id=None, created_project=False, retry_until=None):
+    def _accept_meeting(self, db, job, event, url, *, project_id=None, created_project=False, retry_until=None,
+                        confirmed_until=None):
         original = url
         url, problem = self._meeting_target(db, url)
         if project_id and url:
@@ -562,6 +591,12 @@ class MeetingWorkflow:
                 project = db.execute("SELECT name FROM projects WHERE id=?", (project_id,)).fetchone()
                 problem = f"已创建「{detail_text(project['name'])}」。\n\n{problem}"
             self._reply(db, job, event, problem)
+            return False
+        if self.task_mode and not self.binding.sample_capture and retry_until is None and confirmed_until is None:
+            project = db.execute("SELECT * FROM projects WHERE id=? AND owner=?",
+                                 (project_id, event["sender"])).fetchone()
+            english = private_intent.language(db, event) == "en"
+            self._reply(db, job, event, private_tasks.propose(self, db, job, event, project, url, english))
             return False
         approval = self.binding.recall_approval
         meeting_id = db.execute(
@@ -597,7 +632,9 @@ class MeetingWorkflow:
         self._reply(db, job, event, f"**{heading}**\n\n{detail}", meeting_id)
         enqueue(db, f"dispatch:{meeting_id}", "dispatch", meeting_id,
                 {"verified_request": team_dispatch_id(self._meeting(db, meeting_id)),
-                 **({"retry_until": retry_until} if retry_until is not None else {})})
+                 **({"retry_until": retry_until} if retry_until is not None else {}),
+                 **({"confirmed_until": confirmed_until,
+                     "bot_name": private_tasks.dispatch_name(self, db)} if self.task_mode else {})})
         return True
 
     def _receipt(self, db, job, kind, payload):
@@ -631,6 +668,8 @@ class MeetingWorkflow:
                      and (not meeting["project_id"] or db.execute(
                          "SELECT 1 FROM projects WHERE id=? AND owner=?", (meeting["project_id"], self.binding.sender),
                      ).fetchone()))
+            if payload.get("confirmed_until") is not None:
+                valid = valid and time.time() < payload["confirmed_until"]
             if "retry_until" in payload:
                 valid = valid and credit and time.time() < payload["retry_until"]
             if credit:
@@ -645,10 +684,10 @@ class MeetingWorkflow:
                     trace(db, meeting["id"], "dispatch", "warn", "prior_attempt_needs_reconciliation")
                     return "blocked"
                 trace(db, meeting["id"], "dispatch_approval", "fail", "approval_not_valid_at_dispatch")
-                if "retry_until" in payload:
+                if "retry_until" in payload or payload.get("confirmed_until") is not None:
                     db.execute("UPDATE meeting_dispatch_approvals SET usage_complete=1 WHERE meeting_id=?",
                                (meeting["id"],))
-                    self._close(db, meeting["id"], "retry_expired")
+                    self._close(db, meeting["id"], "retry_expired" if "retry_until" in payload else "dispatch_approval_expired")
                 else:
                     self._close(db, meeting["id"], "dispatch_approval_expired")
                 self._notify_recording_block(db, meeting["id"])
@@ -656,6 +695,7 @@ class MeetingWorkflow:
         result = self._receipt(db, job, "dispatch", {
             "meeting_id": meeting["id"], "zoom_url": meeting["zoom_url"], "muted": True,
             **({"team_dispatch": identifier} if credit else {}),
+            **({"bot_name": payload["bot_name"]} if payload.get("bot_name") else {}),
         })
         if result is None:
             db.execute("UPDATE meetings SET problem='dispatch_unknown' WHERE id=?", (meeting["id"],))
@@ -988,7 +1028,14 @@ class MeetingWorkflow:
             message = self.guide
             payload = {**payload, "card_title": PRIVATE_GUIDE_TITLE}
         payload = {**payload, "text": private_text(message) or "发送 /help 可查看用法。"}
-        if self._receipt(db, job, "send", payload) is None:
+        if self.task_mode:
+            payload = private_tasks.delivery(self, db, job, payload)
+            if payload is None:
+                return "blocked"
+        sent = self._receipt(db, job, "send", payload)
+        if sent and self.task_mode:
+            private_tasks.offered(db, job, payload)
+        if sent is None:
             trace(db, meeting_id, "delivery", "warn", "result_unknown")
             if payload.get("note_page"):
                 db.execute("UPDATE meetings SET problem='delivery_unknown' WHERE id=?", (meeting_id,))

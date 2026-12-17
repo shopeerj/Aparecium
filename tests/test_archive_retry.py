@@ -162,7 +162,11 @@ class ArchiveRetryTests(unittest.TestCase):
         with ThreadPoolExecutor(1) as pool:
             self.pilot.workflow.notes_pool = pool
             for _ in range(12):
-                self.drain()
+                # Stop at submission even if the synthetic worker has already completed.
+                # Draining through a fast future can otherwise skip the intended race.
+                for _ in range(60):
+                    if not self.pilot.step() or self.pilot.workflow.notes_pending:
+                        break
                 pending = self.pilot.workflow.notes_pending
                 if not pending:
                     break

@@ -131,7 +131,7 @@ def request(registry, db, group, callback, mid, sent):
     return True
 
 
-def answer(registry, db, job, text):
+def answer(registry, db, job, text, *, dm_task=None):
     """Called only for an authenticated private message, before Zoom or the model can interpret it."""
     bare = text == "确认"
     choice = _CHOICE.fullmatch(text)
@@ -158,6 +158,9 @@ def answer(registry, db, job, text):
     ).fetchone()
     if not delivery:
         return _REVIEW
+    if dm_task is not None and not db.execute(
+            "SELECT 1 FROM dm_jobs WHERE job=? AND task=?", (delivery["id"], dm_task)).fetchone():
+        return "请回到核对链接的原任务线程确认，或在私聊发「/线程状态」重新核对。"
     now = int(registry.clock())
     if row["prompt_name"] != row["name"] or (bare and not row["short_reply"]):
         return _REVIEW

@@ -63,6 +63,8 @@ def run(resources):
     pilot.add_argument("--keychain-helper", type=Path, default=Path(".local/bin/mtgbuddy-seatalk-keychain"),
                        help="Path to the native macOS Keychain helper")
     pilot.add_argument("--codex-executable", type=Path, help="Absolute Codex CLI path for login services")
+    pilot.add_argument("--private-tasks", action="store_true",
+                       help="Use private task threads, slash management and explicit dispatch confirmation")
     pilot.add_argument("--private-intent", action="store_true",
                        help="Use workspace Codex for redacted private language and intent classification")
     pilot.add_argument("--private-users", type=Path, metavar="EMPLOYEE_LIST",
@@ -300,7 +302,7 @@ def run(resources):
                                  thread_read=args.thread_read, thread_route=route,
                                  multi_thread=args.multi_thread, group_profile=group_profile,
                                  recall=recall, recall_approval=approval, team_credit=credit,
-                                 private_intent=args.private_intent)
+                                 private_intent=args.private_intent, private_tasks=args.private_tasks)
         except (OSError, ValueError, sqlite3.Error, SeaTalkError) as error:
             parser.error(str(error))
         if args.websocket:

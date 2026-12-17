@@ -277,11 +277,12 @@ class LiveTrialTests(unittest.TestCase):
             "type": "turn.completed", "usage": {"input_tokens": 250, "output_tokens": 60},
         }) + "\n", "")
 
-    def send(self, event_id, content=URL, *, owner=APP.employee_code, signed=True, sent=None):
+    def send(self, event_id, content=URL, *, owner=APP.employee_code, signed=True, sent=None, thread=None):
         raw = encode({
             **({"timestamp": sent} if sent is not None else {}),
             "app_id": APP.app_id, "event_type": "message_from_bot_subscriber", "event_id": event_id,
-            "event": {"employee_code": owner, "message": {"tag": "text", "text": {"content": content}}},
+            "event": {"employee_code": owner, "message": {"tag": "text", "text": {"content": content},
+                                                          **({"thread_id": thread} if thread else {})}},
         }).encode()
         return self.service.receive(raw, APP.callback_signature(raw) if signed else "")
 
@@ -797,7 +798,169 @@ class LiveTrialTests(unittest.TestCase):
 
         service.workflow.project_tracker.model.interpret_project = project_model
 
-    def new_team(self, users, *, approval=None, file_transport=None, model=None, credit=None):
+    def task_team(self, **options):
+        directory = self.root / "team"
+        credit = TeamCredit(directory, initial_cents=None if (directory / "team-credit.sqlite3").exists() else 471)
+        self.service = self.new_team(("second",), credit=credit, private_tasks=True, **options)
+        self.status = "waiting_room"
+        self.recording_limit = credit.quote(URL)[0]
+        self.targets = []
+
+        def transport(path, body, token=""):
+            status, result = self.seatalk(path, body, token)
+            if "message" in body:
+                self.targets.append(body.get("thread_id"))
+                if body["message"]["tag"] == "interactive_message":
+                    result["message_id"] = f"root-{len(self.messages)}"
+            return status, result
+
+        self.service.client.transport = transport
+
+    def task_message(self, text, root=None, *, owner=APP.employee_code, sent=None):
+        event_id = f"task-{len(self.messages)}"
+        self.send(event_id, text, owner=owner, sent=int(time.time()) if sent is None else sent, thread=root)
+        self.drain()
+        return self.targets[-1]
+
+    def test_task_confirm_only_in_original_thread_by_owner_and_once(self):
+        self.task_team()
+        self.task_message("/改名 Luna")
+        self.assertIn("Luna", self.messages[-1])
+        other = self.task_message("/新建项目 Atlas")
+        root = self.task_message("Atlas：" + URL)
+        self.assertTrue(root)
+        self.assertIn("会议代听｜Atlas", self.messages[-2])
+        self.assertIn("/确认代听", self.messages[-1])
+        self.assertNotIn("fixture", "".join(self.messages))
+        for value, target, owner in [("确认代听", root, APP.employee_code),
+                                     ("/确认代听", None, APP.employee_code),
+                                     ("/确认代听", other, APP.employee_code),
+                                     ("/确认代听", root, "second")]:
+            self.task_message(value, target, owner=owner)
+        self.task_message("/确认代听", root, sent=int(time.time()) - 240)
+        self.assertEqual([], self.dispatched_names)
+        self.service.primary.recall_poller.next_poll = 0
+        self.assertEqual(root, self.task_message("/确认代听", root))
+        self.assertIn("等候室", self.messages[-1])
+        self.task_message("/确认代听", root)
+        self.assertEqual(["Luna · Bot"], self.dispatched_names)
+        self.task_message("/停止代听", other)
+        self.assertNotIn("leave_call", self.recording_actions())
+        self.task_message("停止代听", root)
+        self.assertNotIn("leave_call", self.recording_actions())
+        self.status = "host_ended"
+        self.service.primary.recall_poller.next_poll = 0
+        self.drain()
+        self.assertTrue(any("｜会议纪要" in m and t == root for m, t in zip(self.messages, self.targets)))
+
+    def test_task_project_selection_requires_an_extra_confirmation(self):
+        self.task_team()
+        root = self.task_message(URL)
+        self.assertIn("/新建项目", self.messages[-1])
+        self.assertEqual(root, self.task_message("/新建项目 Atlas", root))
+        self.assertIn("/确认代听", self.messages[-1])
+        self.task_message("/取消", root)
+        self.task_message("/确认代听", root)
+        self.assertEqual([], self.dispatched_names)
+
+    def test_task_model_may_propose_but_cannot_dispatch_or_edit_commands(self):
+        self.task_team(private_intent=True, multi_thread=True)
+        self.task_message("/新建项目 Atlas")
+        workflow = self.service.primary.workflow
+        result = dict(intent="join", purpose="request", topic="meeting", section="none", locale="en", term="")
+        with patch.object(workflow.intent_model, "classify_private", return_value=result) as model:
+            self.task_message("Atlas：绑定 https://link.seatalk.io/message/open?message_id=fixturethread123")
+            self.task_message("「新建项目 B」")
+            self.task_message("/unknown")
+            self.task_message("改名 Orbit")
+            model.assert_not_called()
+            root = self.task_message("Atlas: please join " + URL)
+            model.assert_called_once()
+            self.assertIn("/confirm", self.messages[-1])
+            self.assertFalse(self.dispatched_names)
+            self.task_message("/改名 Cloud")
+            self.task_message("/confirm", root)
+            self.assertFalse(self.dispatched_names)
+        with workflow.store.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM projects").fetchone()[0], 1)
+            self.assertFalse(db.execute("SELECT 1 FROM project_thread_binding").fetchone())
+
+    def test_task_retry_is_explicit_and_confined_to_its_original_meeting(self):
+        self.task_team()
+        other = self.task_message("/新建项目 Atlas")
+        root = self.task_message("Atlas：" + URL)
+        poller = self.service.primary.recall_poller
+        poller.next_poll = 0
+        self.task_message("/确认代听", root)
+        self.wait_result(poller, int(time.time()))
+        self.assertIn("/重试入会", self.messages[-1])
+        self.assertEqual(root, self.targets[-1])
+        self.task_message("/重试入会", other)
+        self.task_message("重试入会", root)
+        self.assertEqual(len(self.dispatched_names), 1)
+        with patch.object(poller.recall, "create", return_value="f3315245-159a-48c1-8be0-94513979d0ba") as create:
+            self.task_message("/重试入会", root)
+            create.assert_called_once()
+        self.assertEqual(root, self.targets[-1])
+
+    def test_task_expired_and_missing_timestamp_cannot_join(self):
+        self.task_team()
+        self.task_message("/新建项目 Atlas")
+        root = self.task_message("Atlas：" + URL)
+        self.send("missing", "/确认代听", thread=root)
+        self.drain()
+        with patch("time.time", return_value=time.time()+121):
+            self.task_message("/确认代听", root)
+        self.assertFalse(self.dispatched_names)
+
+    def test_task_binding_and_query_keep_user_input_separate(self):
+        self.task_team(multi_thread=True)
+        self.task_message("/新建项目 Atlas")
+        link = "https://link.seatalk.io/message/open?message_id=fixturethread123"
+        self.task_message("/Atlas：绑定 " + link)
+        with self.service.workflow_store.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM project_thread_binding").fetchone()[0], "pending")
+        def interpret(evidence, topics, *, attempt=None):
+            return [{"kind": "proposal", "topic": "操作反馈", "source": ref,
+                     "quote": source["text"], "text": "记录操作反馈"} for ref, source in evidence.items()]
+
+        with patch.object(self.service.primary.workflow.project_tracker.model, "interpret_project", interpret):
+            self.task_message("Atlas：备注：记录「停止代听」的反馈")
+        root = self.task_message("Atlas：查看原文 停止代听")
+        self.assertTrue(root)
+        self.assertIn("「停止代听」", self.messages[-1])
+        self.assertNotIn("「/停止代听」", self.messages[-1])
+
+    def test_task_settings_are_scoped_and_persistent(self):
+        self.task_team()
+        self.task_message("新建项目 Atlas")
+        self.task_message("/我的项目")
+        self.assertNotIn("Atlas", self.messages[-1])
+        self.task_message("/改名 明月")
+        self.task_message("/参会名", owner="second")
+        self.assertNotIn("明月", self.messages[-1])
+        self.task_message("/改名 False\nHost")
+        self.task_team()
+        self.task_message("/参会名")
+        self.assertIn("明月", self.messages[-1])
+        self.task_message("/恢复默认名")
+        self.assertNotIn("明月", self.messages[-1])
+        self.task_message("/help")
+        self.assertIn("/改名", self.messages[-1])
+        self.assertIn("/确认代听", self.messages[-1])
+
+    def test_task_missing_receipt_never_guesses_a_thread(self):
+        self.task_team()
+        self.task_message("/新建项目 Atlas")
+        self.service.client.transport = self.seatalk
+        self.send("no-root", "Atlas：" + URL)
+        self.drain()
+        self.assertIn("无法创建任务线程", self.messages[-1])
+        self.send("guess", "/确认代听", thread="unknown-root", sent=int(time.time()))
+        self.drain()
+        self.assertEqual([], self.dispatched_names)
+
+    def new_team(self, users, *, approval=None, file_transport=None, model=None, credit=None, **options):
         with self.service.store.connect(write=True) as db:
             db.execute("INSERT OR IGNORE INTO seatalk_owner VALUES (?, ?)", (APP.app_id, APP.employee_code))
         self.allowed_recipients = {APP.employee_code, *users}
@@ -808,7 +971,7 @@ class LiveTrialTests(unittest.TestCase):
             client=SeaTalkClient(APP, self.seatalk, file_transport=file_transport), model=model, pdf_uploads=(),
             recall=(RecallClient("recall-fixture", self.recall, recording_limit_seconds=None if credit else 120)
                     if approval or credit else None),
-            recall_approval=approval, team_credit=credit,
+            recall_approval=approval, team_credit=credit, **options,
         )
         if credit:
             for member in pilot.pilots.values():
