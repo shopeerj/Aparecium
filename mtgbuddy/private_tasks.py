@@ -303,7 +303,7 @@ def guide(workflow, english=False):
                  "- 连续录入「/接下来发的都归 Atlas」→「/结束录入」\n- 跳过「/取消这条」"]
         if workflow.guidance.tips.get("pdf"):
             lines[-1] += "\n- 上传 PDF　文件按钮 → 选 PDF → 选项目。同名重传更新。"
-        lines.append("03　**查进展和原话**\n「Atlas：最新进展和待办？」\n「Atlas：查看原文 关键词」")
+        lines.append("03　**查进展和原话**\n看结论、分歧和下一步「Atlas：最新进展？」\n查待办「Atlas：有哪些待办？」\n核对出处「Atlas：查看原文 关键词」")
         if workflow.thread_sync:
             lines.append("04　**同步讨论**\n① 私聊发「/Atlas：绑定 线程链接」。\n"
                          "② 在目标线程发「@Aparecium 绑定」，已发过可跳过。\n"

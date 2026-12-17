@@ -35,6 +35,71 @@ class MinutesModel:
 
 
 class ThreadMinutesTests(unittest.TestCase):
+    def test_five_sources_same_minute_keep_their_own_author(self):
+        from unittest.mock import Mock
+        from mtgbuddy.skills.project_progress.thread_minutes import summarize
+        model = Mock()
+        authors = ["Alex", "Chris", "Sam", "Lee", "Pat"]
+        rows, items = [], []
+        for i, author in enumerate(authors, 1):
+            entry = dict(kind="thread", title="指南", at="2026-01-01T00:01:00Z", speaker=author, offset=0,
+                         text=f"演示资料 {i}", url=ROOT_LINK, thread_root_link=True)
+            rows.append((str(i), 1, entry))
+            items.append(dict(source=str(i), kind="info", text=entry["text"], quote=entry["text"], topic="指南"))
+        model.interpret_project.return_value = list(reversed(items))
+        text, = summarize(model, ("key", "Atlas", rows, 5, 1, "active"), "fixture")
+        for i, author in enumerate(authors, 1):
+            self.assertIn(f"{author} · 08:01　演示资料 {i}", text)
+        self.assertNotIn("缺少作者信息", text)
+
+    def test_matching_sender_can_repair_legacy_author_once(self):
+        with tempfile.TemporaryDirectory() as path:
+            run = ThreadReplay(Path(path), thread_read=False)
+            run.pilot.workflow.project_tracker.model = MinutesModel()
+            with running_server(run.pilot, background=False, handler=SeaTalkHandler) as port:
+                run.chat(port, "新建项目 Atlas")
+                run.chat(port, "Atlas：绑定 " + ROOT_LINK)
+                msg = message("first", "周五灰度。", START + 1, employee="writer")
+                run.event(port, msg)
+                self.assertIn("缺少作者信息", run.chat(port, "Atlas：线程纪要"))
+                msg["sender"]["username"] = "Wrong"
+                run.event(port, msg, group="another")
+                run.event(port, dict(msg, text={"plain_text": "其他内容"}))
+                run.event(port, dict(msg, thread_id="other"))
+                self.assertIn("缺少作者信息", run.chat(port, "Atlas：线程纪要"))
+                msg["sender"]["username"] = "Alex"
+                run.event(port, msg)
+                msg["sender"]["username"] = "Wrong"
+                run.event(port, msg)
+                text = run.chat(port, "Atlas：线程纪要")
+                self.assertIn("Alex · ", text)
+                self.assertNotRegex(text, "Wrong|缺少作者信息")
+                self.assertIn("Alex", run.chat(port, "Atlas：查看原文 周五"))
+                self.assertEqual(run.count_sources(), 1)
+                self.assertFalse(run.reads)
+
+    def test_team_sender_resolution_never_enrolls_members_or_uses_meeting_aliases(self):
+        from threading import Lock
+        from unittest.mock import Mock
+        from mtgbuddy.team_pilot import TeamPilot
+        from mtgbuddy.skills.project_progress.threads import REPLY
+        pilot = Mock()
+        pilot.receive_group_event.return_value = (200, {}, True)
+        team = Mock(members_lock=Lock(), multi_thread=True, pilots={"active": pilot},
+                    member_bindings={"active": "alex.test@example.org"},
+                    dispatch_names={"old": "stale", "active": "other"})
+        event = {"message": message("first", "@Casey 周五灰度。", START + 1, employee="active")}
+        def resolve():
+            TeamPilot.receive_group_event(team, REPLY, START + 2, event)
+            return pilot.receive_group_event.call_args.args[-1]["message"]["sender"]
+        self.assertEqual(resolve()["username"], "alex.test")
+        self.assertNotIn("username", event["message"]["sender"])
+        event["message"]["sender"]["name"] = "Direct"
+        self.assertNotIn("username", resolve())
+        event["message"]["sender"] = {"employee_code": "old"}
+        self.assertNotIn("username", resolve())
+        self.assertEqual(list(team.pilots), ["active"])
+
     def test_authors_come_from_the_source_not_mentions_or_assignees(self):
         from unittest.mock import Mock
         from mtgbuddy.skills.project_progress.thread_minutes import summarize

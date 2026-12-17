@@ -514,7 +514,7 @@ class MeetingWorkflow:
                     text = self.project_tracker.index_note(db, payload["event_id"], self.binding.sender)
             else:
                 scope = (db, payload["project_id"], payload["question"], self.binding.sender)
-                if payload.get("plan") and (not self.project_tracker or not self.intent_model):
+                if payload.get("plan") and (not self.project_tracker or not (self.intent_model or self.task_mode)):
                     text = "This query has expired. /help · 请重新提问。"
                 elif self.project_tracker:
                     keys = self._thread_keys(db, payload["project_id"])
@@ -522,7 +522,7 @@ class MeetingWorkflow:
                     text = self.project_tracker.answer(*scope, workspace=self.workspace_import is not None,
                                                        thread_keys=keys, cited_threads=cited_threads,
                                                        group_id=self.group_sync.group_id if self.group_sync else None,
-                                                       plan=payload.get("plan"))
+                                                       plan=payload.get("plan"), compact=self.task_mode)
                     if cited_threads:
                         quote_scope = {"project_id": payload["project_id"], "keys": sorted(cited_threads)}
                 else:

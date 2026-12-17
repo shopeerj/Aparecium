@@ -351,7 +351,7 @@ class ProjectTracker:
         return "\n\n".join(f"**{SECTION_TITLES[key]}**\n{render[key]()}" for key in sections)
 
     def answer(self, db, project_id, question, owner, *, workspace=False, thread_keys=(),
-               cited_threads=None, group_id=None, plan=None):
+               cited_threads=None, group_id=None, plan=None, compact=False):
         project = self._project(db, project_id, owner)
         section = plan["section"] if plan else None
         en = bool(plan and plan["locale"] == "en")
@@ -386,6 +386,26 @@ class ProjectTracker:
                 label = "Earlier sources" if history else "Source quotes"
             return f"**{detail_text(project['name'])}｜{label}**\n\n" + _quote_answer(
                 matches, question, term=plan["term"] if plan else None, en=en, cited_threads=cited_threads)
+        find_tasks = bool(re.search(r"待办|负责人|谁负责", question))
+        find_progress = ("进展" in question or "上线" in question or "变化" in question or not find_tasks)
+        if plan:
+            find_tasks = section in ("tasks", "progress_tasks")
+            find_progress = section in ("progress", "progress_tasks")
+        if compact and find_progress and (plan or not _HISTORY_QUERY.fullmatch(question)):
+            from .progress_brief import render
+            active = db.execute("SELECT COUNT(*) FROM meetings WHERE project_id=? AND closed=0", (project_id,)).fetchone()[0]
+            notices = []
+            if failed:
+                notices.append(f"Pending sources · {failed}" if en else f"有 {failed} 份材料尚未整理。")
+            if active:
+                notices.append(f"Meetings in progress · {active}" if en else f"还有 {active} 场会议正在处理。")
+            if workspace and (total > tried or failures):
+                notices.append(f"Pending files · {total - tried}, failed · {failures}" if en else workspace_scope)
+            if not records:
+                empty = "No verified project evidence yet." if en else "目前没有可核对的项目进展。"
+                return heading + "\n\n" + empty + " ".join(notices)
+            return render(self.store, db, dict(project, owner=owner), records, en=en,
+                          include_tasks=find_tasks, notices=notices)
         if not records:
             if en:
                 return heading + "\n\nNo verified project evidence yet." + (f" Pending sources · {failed}" if failed else "")
@@ -406,11 +426,6 @@ class ProjectTracker:
             return "\n\n".join(lines)
         if (section == "history" if plan else _HISTORY_QUERY.fullmatch(question)):
             return f"**{detail_text(project['name'])}｜历史安排**\n\n" + _history(records)
-        find_tasks = bool(re.search(r"待办|负责人|谁负责", question))
-        find_progress = ("进展" in question or "上线" in question or "变化" in question or not find_tasks)
-        if plan:
-            find_tasks = section in ("tasks", "progress_tasks")
-            find_progress = section in ("progress", "progress_tasks")
         lines = [heading]
         if find_progress:
             lines.extend(_progress(records))

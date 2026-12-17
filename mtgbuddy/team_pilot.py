@@ -13,6 +13,7 @@ from threading import Lock
 
 from .project_pilot import ProjectPilot
 from .seatalk import ACK, SeaTalkSmoke
+from .skills.project_progress.threads import EVENTS as THREAD_EVENTS
 from .storage import trace
 
 
@@ -266,10 +267,22 @@ class TeamPilot(SeaTalkSmoke):
         return pilot.receive_file(event_id, employee_code, file, thread_id=thread_id) if pilot else (200, ACK, False)
 
     def receive_group_event(self, kind, timestamp, event):
-        if not self.multi_thread:
-            return self.primary.receive_group_event(kind, timestamp, event)
+        if kind not in THREAD_EVENTS:
+            return None
+        # Signed sender metadata only. Do not admit users, query a directory or use Zoom aliases.
+        message = event.get("message")
+        sender = message.get("sender") if isinstance(message, dict) else None
+        code = sender.get("employee_code") if isinstance(sender, dict) else None
         with self.members_lock:
             pilots = list(self.pilots.values())
+            if isinstance(code, str) and code in self.pilots and not any(
+                    sender.get(field) for field in ("username", "name", "email")):
+                email = self.member_bindings.get(code)
+                local = email.partition("@")[0] if email else self.dispatch_names.get(code)
+                if local:
+                    event = dict(event, message=dict(message, sender=dict(sender, username=local)))
+        if not self.multi_thread:
+            return self.primary.receive_group_event(kind, timestamp, event)
         # A group event never admits a new member. Each existing user checks their own routes.
         handled = accepted = retry = False
         for pilot in pilots:

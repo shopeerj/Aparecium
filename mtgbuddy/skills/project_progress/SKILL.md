@@ -11,7 +11,11 @@ Index finalized meetings before the single private delivery. Pass project status
 
 Use the owner-confirmed project ID to select meeting notes, private notes and explicitly linked materials. Save extracted text with its source title, location and any author or timestamp supplied by the provider. Report materials still awaiting a read or whose read failed.
 
-For each answer, cite a literal quote at its stored location. Distinguish current decisions from earlier drafts and proposals. For unresolved conflicts, cite the competing statements with their times and authors when available. Mark missing dates and authors as unknown. Keep internal identifiers out of private replies.
+Private task progress requests show highlights with brief source labels. Keep each dispute together. Never promote unreviewed discussion to a decision or an assignment. For the latest such meeting, check the owner, project, revision and original spans before rendering a short discussion section. Private task source requests, detailed task reports and the legacy evidence view retain literal citations at their stored locations.
+
+Use sender metadata for thread bylines. An authenticated event with only a sender code may use the current app's verified active member username. Keep unknown authors unattributed and explain time-only entries. A matching event can fill a missing author without replacing content, creating a version, or fetching history.
+
+In detailed evidence views, cite a literal quote at its stored location. Distinguish current decisions from earlier drafts and proposals. For unresolved conflicts, cite the competing statements with their times and authors when available. Mark missing dates and authors as unknown. Keep internal identifiers out of private replies.
 
 The real adapter uses read-only Google Workspace APIs and the signed-in company Codex model. Fixture transports exercise import and answer assembly without reading personal accounts or invoking paid APIs. The private guide presents project setup and material intake together, followed by examples for progress, tasks, and source quotes. It adds PDF, Google links, thread sync, and group sync guidance according to the enabled capabilities.
 

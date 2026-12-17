@@ -855,6 +855,22 @@ class LiveTrialTests(unittest.TestCase):
         self.drain()
         return self.targets[-1]
 
+    def test_private_progress_and_original_share_one_task_without_intent_service(self):
+        self.task_team(private_intent=False)
+        workflow = self.service.primary.workflow
+        self.task_message("/新建项目 Atlas")
+        def interpret(evidence, topics, *, attempt=None):
+            return [dict(kind="proposal", topic="试点", source=ref, text="建议周五开展试点。", quote=entry["text"])
+                    for ref, entry in evidence.items()]
+        with patch.object(workflow.project_tracker.model, "interpret_project", side_effect=interpret):
+            self.task_message("Atlas：备注：周五可以开始试点")
+        root = self.task_message("Atlas：最新进展？")
+        self.assertTrue(root)
+        self.assertIn("建议周五开展试点", self.messages[-1])
+        self.assertNotIn("周五可以开始试点", self.messages[-1])
+        self.assertEqual(root, self.task_message("Atlas：查看原文 周五", root))
+        self.assertIn("周五可以开始试点", self.messages[-1])
+
     def test_directory_and_scoped_reads_do_not_depend_on_intent_or_change_a_pending_choice(self):
         self.task_team(private_intent=True, multi_thread=True)
         workflow = self.service.primary.workflow
