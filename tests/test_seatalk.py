@@ -98,6 +98,22 @@ class SeaTalkSmokeTests(unittest.TestCase):
         with self.service.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
 
+    def test_private_thread_reply_contract_survives_token_refresh(self):
+        requests = []
+
+        def provider(path, payload, token=""):
+            if path == "/auth/app_access_token":
+                return 200, {"code": 0, "app_access_token": "fixture", "expire": 300}
+            self.assertEqual(path, "/messaging/v2/single_chat")
+            requests.append(payload)
+            return 200, {"code": 100 if len(requests) == 1 else 0}
+
+        client = SeaTalkClient(APP, transport=provider)
+        client.reply(APP.employee_code, "result", thread_id="original", card_title="unused")
+        expected = {"employee_code": APP.employee_code, "message": {
+            "tag": "text", "thread_id": "original", "text": {"format": 1, "content": "result"}}}
+        self.assertEqual(requests, [expected, expected])
+
     def test_token_expiry_retries_once_after_explicit_rejection(self):
         sent = []
         tokens = iter(("expired", "fresh"))

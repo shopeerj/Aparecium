@@ -60,6 +60,7 @@ class ProjectPilot(SeaTalkSmoke):
                  thread_route=None, multi_thread=False, group_profile=None, recall=None, recall_approval=None, team_credit=None,
                  private_intent=False, private_tasks=False):
         self.private_tasks = private_tasks
+        self.thread_username = None
         if ((recall_approval is not None) + (team_credit is not None) != int(recall is not None)
                 or (recall and sample_meetings)):
             raise ValueError("real Recall requires one dispatch policy and no sample meetings")
@@ -269,7 +270,7 @@ class ProjectPilot(SeaTalkSmoke):
         tracker = self.workflow.project_tracker
         with self.workflow_store.connect() as db:
             allowed = self.thread_sync.multi or root == self.thread_sync.thread_id
-            saved = thread_minutes.snapshot(db, *scope) if allowed else None
+            saved = thread_minutes.snapshot(db, *scope, owner_name=self.thread_username) if allowed else None
             if saved and request.get("binding_key", saved[0]) != saved[0]:
                 saved = None
         used_model = bool(saved and saved[2])

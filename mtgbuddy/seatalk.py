@@ -144,8 +144,8 @@ class SeaTalkClient:
         try:
             return self.transport("/messaging/v2/single_chat", {
                 "employee_code": employee_code,
-                "message": message,
-                **({"thread_id": thread_id} if thread_id else {}),
+                # SeaTalk single_chat treats thread_id as a sibling of tag and text.
+                "message": {**message, "thread_id": thread_id} if thread_id else message,
             }, token)
         except (OSError, HTTPException) as error:
             raise SeaTalkError("send_transport_error", uncertain=True) from error

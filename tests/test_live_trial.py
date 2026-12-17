@@ -841,7 +841,8 @@ class LiveTrialTests(unittest.TestCase):
         def transport(path, body, token=""):
             status, result = self.seatalk(path, body, token)
             if "message" in body:
-                self.targets.append(body.get("thread_id"))
+                self.assertNotIn("thread_id", body)
+                self.targets.append(body["message"].get("thread_id"))
                 if body["message"]["tag"] == "interactive_message":
                     result["message_id"] = f"root-{len(self.messages)}"
             return status, result
@@ -853,6 +854,58 @@ class LiveTrialTests(unittest.TestCase):
         self.send(event_id, text, owner=owner, sent=int(time.time()) if sent is None else sent, thread=root)
         self.drain()
         return self.targets[-1]
+
+    def test_directory_and_scoped_reads_do_not_depend_on_intent_or_change_a_pending_choice(self):
+        self.task_team(private_intent=True, multi_thread=True)
+        workflow = self.service.primary.workflow
+        self.task_message("/新建项目 Other", owner="second")
+        with patch.object(workflow.intent_model, "classify_private", side_effect=TimeoutError) as classify:
+            self.task_message("我有哪些项目")
+            self.assertIn("还没有项目", self.messages[-1])
+            self.assertIn("/新建项目 项目名", self.messages[-1])
+            self.task_message("/新建项目 Atlas AI Flow")
+            self.task_message("/新建项目 Atlas Mobile")
+            invitation = self.task_message(URL)
+            for text in ("我有哪些项目", "/我的项目", "当前有哪些项目？", "What projects do I have?"):
+                start = len(self.targets)
+                root = self.task_message(text)
+                self.assertTrue(root)
+                self.assertNotEqual(invitation, root)
+                self.assertEqual(self.targets[start:], [None, root])
+                self.assertIn("1. Atlas AI Flow", self.messages[-1])
+                self.assertIn("2. Atlas Mobile", self.messages[-1])
+                self.assertNotIn("Other", self.messages[-1])
+                self.assertNotIn("项目材料", self.messages[-2])
+            self.task_message("Atlas：最新进展？")
+            self.assertIn("多个项目", self.messages[-1])
+            for question in ("latest progress?", "最新进展和待办？", "有哪些待办？", "最新进展？"):
+                root = self.task_message("Atlas AI Flow：" + question)
+                self.assertNotEqual(invitation, root)
+                self.assertIn("Atlas AI Flow｜", self.messages[-1])
+                self.assertNotIn("暂时没能识别", self.messages[-1])
+            classify.assert_not_called()
+            with workflow.store.connect() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM project_pending").fetchone()[0], 1)
+                self.assertFalse(db.execute("SELECT 1 FROM project_materials").fetchone())
+            self.assertEqual(invitation, self.task_message("1", invitation))
+            self.assertIn("/确认代听", self.messages[-1])
+            self.assertFalse(self.dispatched_names)
+
+    def test_directory_classification_has_no_write_authority_and_pages_stay_in_one_task(self):
+        self.task_team(private_intent=True)
+        workflow = self.service.primary.workflow
+        for i in range(36):
+            self.task_message(f"/新建项目 Atlas {i:02}")
+        result = dict(intent="directory", purpose="ask", topic="project", section="none", locale="en", term="")
+        with patch.object(workflow.intent_model, "classify_private", return_value=result):
+            root = self.task_message("Could you bring up my list of workstreams?")
+            self.assertTrue(root)
+            self.assertEqual(self.targets[-3:], [None, root, root])
+            self.assertIn("My projects", self.messages[-3])
+            self.assertIn("36. Atlas 35", self.messages[-1])
+            self.assertFalse(self.dispatched_names)
+        with workflow.store.connect() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM project_materials").fetchone())
 
     def test_task_non_meeting_requests_have_one_card_and_stay_scoped(self):
         self.task_team(multi_thread=True)

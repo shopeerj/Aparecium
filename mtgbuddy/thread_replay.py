@@ -143,7 +143,7 @@ def replay_threads(root):
         assert run.count_sources() == 2
     with running_server(run.restart(), background=False, handler=SeaTalkHandler) as port:
         answer = run.chat(port, "Atlas：查看原文 灰度")
-        assert "北京时间" in answer and " · RJ · SeaTalk 线程" in answer and "原消息" in answer
+        assert "北京时间" in answer and " · 我 · SeaTalk 线程" in answer and "原消息" in answer
         assert answer.index("灰度发布时间") < answer.index("灰度验收")
         assert "message%5Fid=atlas-first" in answer and "message%5Fid=atlas-second" in answer
         assert "未找到" in run.chat(port, "Orion：查看原文 灰度")

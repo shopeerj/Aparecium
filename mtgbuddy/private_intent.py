@@ -19,6 +19,7 @@ material, project names and links). Use en for English including slang, zh for C
 Return one intent. Capabilities includes general questions about what you can do.
 how_to asks for instructions. Distinguish a real request to join from an example, negation,
 or quoted text. greeting includes thanks. outside covers unsupported work like writing email.
+Use directory only to list the user's own projects, with purpose ask or request and section none.
 Use query for project progress, open tasks, history or exact quotes. For quote use only the
 verbatim search fragment in term. For all other requests term must be an empty string.
 material means a clear factual update with purpose inform. Never label a command, greeting,
@@ -27,7 +28,7 @@ Only query may use a section other than none, with purpose ask or request.
 Use topic meeting for Zoom instructions. Otherwise use none for unused topic and section.
 A project marker is a name, not an instruction. Never invent actions or answers."""
 _FIELDS = {
-    "intent": ["capabilities", "greeting", "outside", "unclear", "how_to", "query", "join", "no_dispatch", "material"],
+    "intent": ["capabilities", "greeting", "outside", "unclear", "how_to", "query", "directory", "join", "no_dispatch", "material"],
     "purpose": ["ask", "inform", "request", "negate", "example", "unknown"],
     "locale": ["zh", "en", "es", "id", "fr", "other"],
     "topic": ["none", "meeting", "query", "project", "pdf", "thread", "workspace", "group"],
@@ -72,6 +73,57 @@ def _fallback_language(text, previous):
 def _projects(db, event):
     return db.execute("SELECT id,name,name_key FROM projects WHERE owner=? ORDER BY name_key",
                       (event["sender"],)).fetchall()
+
+
+# A project directory is a read, never a response to a pending picker.
+_DIRECTORY = re.compile(
+    r"(?:请|麻烦)?(?:帮我|给我)?(?:列出|看看|查看|查一下|列一下|显示|看一下)?"
+    r"(?:我(?:现在|目前|当前)?有(?:哪些|哪几个|什么)|(?:现在|目前|当前)?(?:我)?有(?:哪些|哪几个|什么)|"
+    r"(?:现在|目前|当前)?(?:我的)?(?:所有|全部|已有的?)?)项目(?:列表|清单|有哪些|有哪几个|有什么)?"
+    r"|(?:(?:show|list)(?: me)? (?:all )?my projects|my projects|what projects do i have)", re.I)
+_READS = {
+    "progress": r"(?:最新|当前|目前|查看|查)?(?:项目)?(?:进展|进度)(?:如何|怎么样|是什么)?|(?:latest )?(?:progress|update|status)",
+    "tasks": r"(?:查看|查|看看|有哪些|还有哪些)?待办(?:事项|有哪些)?|(?:open )?tasks",
+    "progress_tasks": r"(?:最新|当前|目前)?(?:项目)?进展(?:和|与|及|、)待办(?:事项)?|(?:latest )?progress and (?:open )?tasks",
+}
+
+
+def direct_read(text, choices):
+    """Return only a closed read plan. Never extract commands from a note or a link."""
+    key = projects._key(text).rstrip("?。! ").strip()
+    if key in ("/我的项目", "/查看项目") or (key != "项目" and _DIRECTORY.fullmatch(key)):
+        return "directory", ("zh" if re.search(r"[\u3400-\u9fff]", key) else "en"), None
+    if key.startswith("/") or projects._NOTE.match(text) or _URL.search(text):
+        return None
+    scope, content = projects._scoped_input(text, choices)
+    request = projects._key(content).rstrip("?。! ").strip()
+    for section, pattern in _READS.items():
+        if re.fullmatch(pattern, request):
+            return section, ("zh" if re.search(r"[\u3400-\u9fff]", request) else "en"), scope
+    return None
+
+
+def send_directory(workflow, db, job, event, choices, english):
+    new = ("/" if workflow.task_mode else "") + ("新建项目 ProjectName" if english else "新建项目 项目名")
+    title = "My projects" if english else "我的项目"
+    if workflow.task_mode:
+        from .private_tasks import task_for
+        db.execute("UPDATE dm_tasks SET title=? WHERE id=? AND root IS NULL AND owner=? AND chat=?",
+                   (title, task_for(db, job), event["sender"], event["chat"]))
+    if not choices:
+        hint = (f"No projects yet. Send “{new}” to create one." if english else
+                f"你还没有项目。发送「{new}」创建第一个项目。")
+        return workflow._reply(db, job, event, f"**{title}**\n\n{hint}")
+    # Each name has at most 40 characters before Markdown escaping.
+    for offset in range(0, len(choices), 35):
+        lines = [f"**{title} · {len(choices)}**", ""]
+        chunk = choices[offset:offset + 35]
+        lines.extend(f"{i}. {detail_text(p['name'])}" for i, p in enumerate(chunk, offset + 1))
+        if offset + len(chunk) == len(choices):
+            name = detail_text(choices[0]["name"])
+            lines += ["", f"Try “{name}: latest progress?”" if english else f"查进展可发「{name}：最新进展？」。"]
+        enqueue(db, f"directory:{job['id']}:{offset}", "send",
+                payload={"chat": event["chat"], "text": "\n".join(lines)})
 
 
 def _project(text, choices):
@@ -195,7 +247,7 @@ def _validate(result, data):
         raise ValueError
     query = result["intent"] == "query"
     if (query != (result["section"] != "none") or (term and result["section"] not in ("quote", "historical_quote"))
-            or (query and result["purpose"] not in ("ask", "request"))
+            or (result["intent"] in ("query", "directory") and result["purpose"] not in ("ask", "request"))
             or (result["intent"] == "join" and result["purpose"] != "request")
             or (result["intent"] == "material" and result["purpose"] != "inform")):
         raise ValueError
@@ -270,6 +322,19 @@ def process(workflow):
     return True
 
 
+def read_project(db, event, project, plan):
+    if project:
+        enqueue(db, "project-answer:" + event["id"], "project_answer", payload={
+            "chat": event["chat"], "project_id": project["id"], "question": event["text"].strip(), "plan": plan,
+        })
+        return None
+    en = plan["locale"] == "en"
+    if projects.current_pending(db, event):
+        return ("Which project? Please repeat the question with the full project name."
+                if en else "请在问题里加上完整项目名。上一条待选消息会保留。")
+    return _choose(db, event, plan, en)
+
+
 def _respond(workflow, db, event, result, locale, project, content, context, *, job=None):
     intent, purpose = result["intent"], result["purpose"]
     en = locale == "en"
@@ -285,17 +350,11 @@ def _respond(workflow, db, event, result, locale, project, content, context, *, 
                 return prompt
         if intent != "query" or not project:
             return _guide_meeting(en)
+    if intent == "directory" and workflow.project_tracker:
+        return send_directory(workflow, db, job, event, _projects(db, event), en)
     if intent == "query" and workflow.project_tracker:
         plan = {"section": result["section"], "term": result["term"], "locale": locale}
-        if project:
-            enqueue(db, "project-answer:" + event["id"], "project_answer", payload={
-                "chat": event["chat"], "project_id": project["id"], "question": text, "plan": plan,
-            })
-            return None
-        if context and context["pending_id"]:
-            return ("Which project? Please repeat the question with the full project name."
-                    if en else "请在问题里加上完整项目名。上一条待选消息会保留。")
-        return _choose(db, event, plan, en)
+        return read_project(db, event, project, plan)
     if (intent == "material" and purpose == "inform" and not re.search(r"[?？]|https?://", text, re.I)
             and not invitations.NEGATIVE.search(text) and not workflow.guidance.reply(content)):
         # Only an explicit project or existing continuous intake can authorize storage.
