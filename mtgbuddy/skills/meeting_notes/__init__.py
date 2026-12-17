@@ -2,35 +2,30 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .review import LABELS as REVIEW_LABELS
+
 
 def guide_section(*, projects, resident, shared=False):
-    invite = ("发「项目名：Zoom 参会链接」，或直接发链接后选项目。"
-              if projects else "发已获准的 Zoom 参会链接。")
+    invite = "发已获准的 Zoom 参会链接" + ("，再选项目。" if projects else "。")
     if shared:
-        invite = ("发 Zoom 链接或「会议号：数字」后选项目，也可发「项目名：Zoom 链接」。支持个人会议室。"
-                  "有密码时请发含密码的完整邀请。代听使用团队共享额度。")
+        invite = "发 Zoom 链接或「会议号：数字」→ 选项目。支持个人会议室，带密码请发完整链接。"
     elif resident:
-        invite = "每场需先登记代听授权。支持 Zoom 参会链接和个人会议室链接。有密码时，请用含密码的完整邀请登记。" + invite
-    if projects and not shared:
-        invite += "单独发送链接，或写完整项目名和链接。"
-    if projects:
-        invite += "附说明时不会直接入会。仅需收藏请写「备注：链接」。"
-    waiting = ("- **等候室**　进入时提醒你一次，等满 3 分钟仍未入会再提醒一次。最多等 10 分钟，等待也会消耗团队额度。\n"
-               "- **超时重试**　确认主持人可以放行后，超时起 10 分钟内发「重试入会」，沿用原会议和项目。过期请重发邀请。\n"
-               if shared else "")
-    archive = "并归入所选项目" if projects else ""
-    return (
-        "会议代听与纪要",
-        f"- **发起代听**　{invite}\n"
-        f"{waiting}"
-        "- **会中**　主持人放行并允许录制后，我会静音代听。发「会议状态」看进度，发「停止代听」让我退出。\n"
-        f"- **会后**　主持人结束会议后，我会自动整理纪要并发回私聊{archive}。每次只推送一条结果。\n"
-        "- **查纪要**　「查看纪要」看结论和下一步，长文用「/会议 纪要 第2页」。"
-        "未通过可发「重试纪要」。",
-    )
+        invite = "每场需先登记代听授权，再发 Zoom 链接。支持个人会议室链接。"
+    lines = [
+        invite,
+        "主持人放行并允许录制后代听，会后自动整理纪要，私聊回传" + ("并归档。" if projects else "。"),
+        "- 查进度「会议状态」 · 退出「停止代听」" + ("，有转录时发片段纪要。" if resident or shared else ""),
+        "- 看结果「查看纪要」 · 翻页「/会议 纪要 第2页」",
+        "- 「待确认」看对应条目。「待复核」可发「重试纪要」。",
+    ]
+    if shared:
+        lines += ["等候消耗团队共享额度。进入时和第 3 分钟提醒，最多等 10 分钟。"
+                  "超时后 10 分钟内可发「重试入会」。"]
+    return "会议代听与纪要", "\n".join(lines)
 
 
 TITLES = {
+    "context": "背景",
     "background": "会议背景",
     "decision": "关键结论",
     "proposal": "备选方案",
@@ -47,7 +42,7 @@ LABELS = {
 ACTION_STATES = ("已认领", "待执行", "已指派待确认", "会上计划", "有条件执行", "已完成", "待确认")
 PROPOSAL_STATES = ("备选方案", "建议", "预期目标", "有条件计划", "已采纳", "已取消")
 _DISPLAY_SECTIONS = (
-    ("会议背景", {"background"}), ("关键结论", {"decision", "proposal"}),
+    ("会议背景", {"context", "background"}), ("关键结论", {"decision", "proposal"}),
     ("待确认问题", {"question"}), ("行动项", {"action"}),
 )
 _INTERNAL_REFERENCE = re.compile(
@@ -267,32 +262,49 @@ def normalize_draft(draft):
 
 def brief_issues(draft):
     items = draft["items"]
+    if sum(i.get("kind") == "context" for i in items) > 1:
+        return ["将讨论背景合并为一句。"]
     if len(items) > 6 or sum(len(i["text"]) for i in items) > 320:
         return ["合并同类信息，压缩为至多六条、正文合计不超过二百四十字。"]
     return []
 
 
-def _brief(note, title, ended_at):
+def _section(item):
+    return "question" if item.get("pending") and item["kind"] == "decision" else item["kind"]
+
+
+def _mark(item, text):
+    fields = item.get("pending", ())
+    if not fields:
+        return text
+    labels = "、".join(REVIEW_LABELS[k] for k in fields if k != "content") or "待确认"
+    return f"【{labels}】{text}"
+
+
+def _brief(note, title, ended_at, retry):
     header = [title]
     archive = note.get("archive")
     if archive:
         header.append("项目　" + detail_text(archive["project"]))
     if ended_at:
         end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
-        header.append(end.strftime("%m/%d %H:%M（北京时间）"))
-    if note.get("limited_recording"):
+        label = "代听截止 " if note.get("early_exit") else "结束时间 "
+        header.append(label + end.strftime("%m/%d %H:%M（北京时间）"))
+    if note.get("early_exit"):
+        header.append("仅整理代听期间的发言，未覆盖后续讨论。")
+    elif note.get("limited_recording"):
         header.append("仅整理已录制片段。")
     if note["quality"] != "reviewed":
-        header.append("**待复核**　请结合原话核对，或发送「重试纪要」。")
+        header.append(f"**待复核**　请结合原话核对，或发送「{retry}」。")
     if archive and not archive["indexed"]:
         header.append("原文已保存，项目进展暂未更新。")
-    sections = [("关键结论", ("decision",)), ("待确认", ("question",)),
-                ("下一步", ("action",)), ("讨论方案", ("proposal",)), ("背景", ("background",))]
+    sections = [("背景", ("context",)), ("关键结论", ("decision",)), ("待确认", ("question",)),
+                ("下一步", ("action",)), ("讨论方案", ("proposal",)), ("现状与限制", ("background",))]
     blocks = []
     for heading, kinds in sections:
         lines = []
         for item in note["items"]:
-            if item["kind"] not in kinds:
+            if _section(item) not in kinds:
                 continue
             text = detail_text(item["text"])
             if item["kind"] == "action":
@@ -311,6 +323,7 @@ def _brief(note, title, ended_at):
                 text = f"{item['status']} · {text}"
             elif item["kind"] == "question" and item.get("owner"):
                 text += "（" + detail_text(item["owner"]) + " 跟进）"
+            text = _mark(item, text)
             if text and text not in lines:
                 lines.append(text)
         if heading == "待确认" and archive and archive["conflict"]:
@@ -322,14 +335,18 @@ def _brief(note, title, ended_at):
     return "\n\n".join(part for part in [title, "\n".join(header[1:]), *blocks] if part)
 
 
-def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -> list[str]:
+def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None, task_mode=False) -> list[str]:
+    retry = "/重试纪要" if task_mode else "重试纪要"
+    early = note.get("early_exit")
+    scope = "**覆盖范围**　仅整理代听期间的发言，未覆盖后续讨论。" if early else ""
     if note["quality"] == "needs_review" and not note["items"]:
-        return ["**会议纪要待复核**\n\n本场转录已保存，纪要暂时未通过核对。\n\n"
-                "发送「重试纪要」，我会用本场转录重新整理。"]
+        return ["**会议纪要待复核**\n\n" + (scope + "\n\n" if early else "") +
+                "本场转录已保存，纪要暂时未通过核对。\n\n"
+                f"发送「{retry}」，我会用本场转录重新整理。"]
     topic = detail_text(note.get("title", "")).removesuffix("会议纪要").strip(" ｜|-—")
     title = f"**{topic}｜会议纪要**" if topic else "**Zoom 会议纪要**"
     if note.get("format") == "brief":
-        brief = _brief(note, title, ended_at)
+        brief = _brief(note, title, ended_at, retry)
         if len(brief) <= min(target_chars, 1000):
             return [brief]
     lines = [title, ""]
@@ -337,23 +354,26 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     if archive:
         name = detail_text(archive["project"])
         lines.append(f"项目　{name}" if archive["indexed"] else f"项目　{name}（原文已保存，项目进展暂未更新）")
-    if note.get("limited_recording"):
+    if early:
+        lines.append(scope)
+    elif note.get("limited_recording"):
         lines.append("**覆盖范围**　仅整理已录制片段。")
     if ended_at:
         end = datetime.fromisoformat(ended_at.replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Shanghai"))
-        lines.append(f"结束时间 {end:%Y-%m-%d %H:%M}（北京时间）")
+        label = "代听截止" if early else "结束时间"
+        lines.append(f"{label} {end:%Y-%m-%d %H:%M}（北京时间）")
     speakers = dict.fromkeys(
         detail_text(name) for segment in segments
         if (name := private_text(segment["speaker"])) and not _ANONYMOUS_SPEAKER.fullmatch(name)
     )
     lines.append("可识别发言者 " + ("、".join(speakers) or "待确认"))
     if note["quality"] == "needs_review":
-        lines.extend(("", "**待复核**　部分内容仍需结合原话核对。发送「重试纪要」可重新整理。"))
+        lines.extend(("", f"**待复核**　部分内容仍需结合原话核对。发送「{retry}」可重新整理。"))
     blocks = []
     for index, (heading, kinds) in enumerate(_DISPLAY_SECTIONS, 1):
         group = []
         for item in note["items"]:
-            if item["kind"] not in kinds:
+            if _section(item) not in kinds:
                 continue
             item_text = detail_text(item["text"])
             if item["kind"] == "proposal":
@@ -372,6 +392,7 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
                 details = [f"{label} {value}" for label, value in (("跟进人", owner), ("相关方", related)) if value]
                 if details:
                     item_text += "\n   " + " ｜ ".join(details)
+            item_text = _mark(item, item_text)
             if item_text not in group:
                 group.append(item_text)
         if heading == "待确认问题" and archive and archive["conflict"]:
@@ -387,7 +408,7 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     result = ["\n".join(lines)]
     for block in blocks:
         if len(result[-1]) + len(block) + 1 > target_chars and len(result[-1]) > len(title):
-            result.append(title)
+            result.append(title + ("\n" + scope if early else ""))
         result[-1] += "\n" + block
     if len(result) == 1:
         return result

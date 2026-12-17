@@ -88,7 +88,7 @@ class LiveTrial(SeaTalkSmoke):
         with self.workflow_store.connect() as db:
             return db.execute(
                 """SELECT 1 FROM meetings WHERE id=? AND sender=? AND chat=? AND zoom_url=?
-                   AND closed=0 AND end_reason IS NULL AND problem IS NULL""",
+                   AND closed=0 AND leave_requested=0 AND end_reason IS NULL AND problem IS NULL""",
                 (meeting_id, self.owner, self.owner, self.url),
             ).fetchone() is not None
 

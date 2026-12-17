@@ -254,13 +254,13 @@ def prepare(workflow, db, job, event, shortcuts):
 
 def guide(workflow, english=False):
     if english:
-        lines = ["**Aparecium guide**", "**Start here**\nOpen each task card for guidance and results. "
-                 "Use / for commands. Send notes and questions directly.",
+        lines = ["**Aparecium guide**", "**Start here**\nOpen task cards for next steps. "
+                 "Use / for commands only.",
                  "**Projects**\nCreate “/新建项目 Atlas” or list “/我的项目”. Reply with the project number or name.",
                  "**Zoom**\nSend the link → pick a project → check the meeting and name. "
                  "Reply /confirm or /cancel in that thread within 2 min. Host admission and recording permission apply.\n"
                  "Name /改名 Luna · View /参会名 · Reset /恢复默认名\n"
-                 "Status /会议状态 · Leave /停止代听 · Notes /查看纪要 · Retry /重试纪要\n"
+                 "Status /会议状态 · Stop /停止代听 for partial notes if transcribed. View /查看纪要 · Retry /重试纪要\n"
                  "Waiting uses credit. Alerts at entry and 3 min. After 10 min, retry with /重试入会 within 10 min.",
                  "**Materials and queries**\nSend “Atlas: Note: update” or ask “What are the open tasks for Atlas?”"]
         if workflow.guidance.tips.get("pdf"):
@@ -275,8 +275,8 @@ def guide(workflow, english=False):
                  "01　**会议代听**\n发 Zoom 链接 → 选项目 → 核对会议和参会名。\n"
                  "2 分钟内在任务线程发「/确认代听」或「/取消」。主持人放行并允许录制后开始代听。\n"
                  "- 改名「/改名 小鹿」 · 查看「/参会名」 · 重置「/恢复默认名」\n"
-                 "- 进度「/会议状态」 · 退出「/停止代听」\n"
-                 "- 看纪要「/查看纪要」 · 待复核「/重试纪要」\n"
+                 "- 进度「/会议状态」 · 提前退出「/停止代听」，有可用转录时自动发片段纪要。\n"
+                 "- 看纪要「/查看纪要」 · 「待确认」核对单条内容，「待复核」可发「/重试纪要」。\n"
                  "等候消耗额度。进入时和第 3 分钟提醒。等满 10 分钟退出后，10 分钟内可在原线程发「/重试入会」。",
                  "02　**添加材料**\n直接发「Atlas：备注内容」，或发材料后回编号或全名选项目。\n"
                  "- 连续录入「/接下来发的都归 Atlas」→「/结束录入」\n- 跳过「/取消这条」"]
@@ -312,10 +312,6 @@ def instructions(text):
 
 
 def delivery(workflow, db, job, payload):
-    if payload.get("note_page") or payload["text"].split("\n", 1)[0].endswith("｜会议纪要**"):
-        payload = {**payload, "text": payload["text"].replace(
-            "**待复核**　请结合原话核对，或发送「重试纪要」。",
-            "**待复核**　请结合原话核对，或发送「/重试纪要」。", 1)}
     if (payload.get("pending_event") or payload.get("retry_offer")
             or job["job_key"].startswith(("thread-review:", "thread-prompt:"))
             or (job["job_key"].startswith("reply:seatalk:") and db.execute(

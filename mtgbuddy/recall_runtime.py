@@ -241,7 +241,7 @@ class RecallPoller:
                                   stop_capture=not ended)
             if not ended and self.host_session_limit is not None and elapsed >= self.host_session_limit:
                 return self._emit(bot_id, "permission_denied", reason="trial_time_limit", stop_capture=True)
-            if ended and not captured:
+            if ended and not captured and not meeting["leave_requested"]:
                 ended_with = {change.get("sub_code") for change in changes if change.get("code") == "call_ended"}
                 if (len(ended_with) == 1 and ended_with <= waiting_room.TIMEOUT_CODES
                         and states <= waiting_room.WAIT_STATES | {"call_ended", "done"}
@@ -275,6 +275,8 @@ class RecallPoller:
             queued = self._emit(bot_id, "admitted")
 
         if not ended:
+            if meeting["leave_requested"]:
+                return queued
             if self.host_approval and not captured and "in_call_not_recording" in states:
                 return self._poll_host_approval(bot_id, "recording_permission_allowed" in states) or queued
             if captured and recording and not meeting["recording_id"]:
@@ -283,11 +285,20 @@ class RecallPoller:
         end_events = [change for change in changes if change.get("code") == "call_ended"]
         reasons = {end_reason(change.get("sub_code")) for change in end_events}
         reason = reasons.pop() if len(reasons) == 1 else "ended_unknown"
+        requested = (meeting["leave_requested"] and reason == "user_left"
+                     and self.receipts.state(f"leave:{meeting['id']}") in {"done", "started", "uncertain"})
+        if reason == "user_left" and not requested:
+            reason = "ended_unknown"
+        if meeting["leave_requested"] and not captured and (requested or reason == "host_ended"):
+            return self._emit(bot_id, "permission_denied", reason="left_before_recording") or queued
+        if meeting["end_reason"] and meeting["end_reason"] != reason:
+            self._warn("conflicting_end_reason")
+            return self._emit(bot_id, "fatal") or queued
         if not meeting["end_reason"]:
             end = end_events[0]
             queued = self._emit(bot_id, "call_ended", reason=reason,
                                 ended_at=end.get("created_at") or end.get("updated_at")) or queued
-        if reason != "host_ended":
+        if reason != "host_ended" and not requested:
             return queued
         if not captured:
             return self._emit(bot_id, "permission_denied") or queued
