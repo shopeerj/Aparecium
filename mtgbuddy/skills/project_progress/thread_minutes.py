@@ -35,13 +35,15 @@ def _sources(db, project_id, binding_key):
     return [row for row in _available_sources(db, project_id) if row["source_key"].startswith(prefix)]
 
 
-def snapshot(db, owner, project_id, thread_id):
+def snapshot(db, owner, project_id, thread_id, *, owner_name=None):
     binding = _binding(db, owner, project_id, thread_id)
     if not binding:
         return None
     recent = []
     for row in _sources(db, project_id, binding["binding_key"]):
         message = json.loads(row["evidence"])["message"]
+        if owner_name and message.get("speaker") == "我":
+            message["speaker"] = owner_name
         recent.append((row["source_key"], row["version"], message))
     recent.sort(key=lambda item: (item[2]["at"], item[0]), reverse=True)
     selected = []
@@ -124,19 +126,27 @@ def _digest(name, rows, total, records, state):
     def add(section, item, prefix=""):
         def clean_text(value):
             return re.sub(r"https?://\S+|@\S+", "", value, flags=re.I).strip()
+        origin = item["origin"]
+        author = origin.get("speaker", "")
+        if author in ("发言者待核对", "发言者", "同事", "未知") or "@" in author:
+            author = ""
         clean = clean_text(item["text"])
+        # Do not turn a generic audience or an assignee into the author.
+        clean = re.sub(r"^(?:(?:有)?(?:发言者|发言人|同事)|线程)(?=建议|分享|提出|指出|说明|表示|提到)", "", clean)
+        clean = re.sub(r"^同事(?=可(?:以|从|将|把|在|通过))", "", clean)
         text = detail_text(clean).strip()
-        if not text or (section, prefix, text) in seen:
+        identity = (section, prefix, text, author)
+        if not text or identity in seen:
             return
-        seen.add((section, prefix, text))
+        seen.add(identity)
         if section == "下一步":
             fields = [detail_text(clean_text(item[k])) for k in ("owner", "due", "status")
                       if item[k] and clean_text(item[k]) and item[k] not in text]
             if fields:
                 text += "（" + " · ".join(fields) + "）"
-        origin = item["origin"]
         when = _local(origin).strftime("%H:%M" if same_day else "%m/%d %H:%M")
-        groups[section].append(f"- {prefix}{text}　· {when}")
+        source = f"{detail_text(author)} · {when}" if author else when
+        groups[section].append(f"- {prefix}{text}　· {source}")
         used.append(origin)
 
     for topic, (decision, positions) in _decisions(records).items():

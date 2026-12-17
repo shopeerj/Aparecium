@@ -190,6 +190,8 @@ class TeamPilot(SeaTalkSmoke):
                                (self.config.app_id, employee, local))
                 self.dispatch_names[employee] = local
         if local:
+            # Older thread evidence used "我" for this verified owner. Never use a custom Zoom name.
+            pilot.thread_username = local
             pilot.workflow.services.bot_name = f"{local}'s Aparecium Bot"
 
     def _member_pilot(self, employee, *, recall=None, recall_approval=None):

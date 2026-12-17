@@ -196,6 +196,8 @@ def prepare(workflow, db, job, event, shortcuts):
     managed = (command in shortcuts or _management(workflow, command)
                or (scope and _management(workflow, content)))
     owner, chat = event["sender"], event["chat"]
+    read = (private_intent.direct_read(text, choices)
+            if workflow.project_tracker and not event.get("pdf") else None)
 
     def reply(message):
         if message:
@@ -209,6 +211,25 @@ def prepare(workflow, db, job, event, shortcuts):
         task = row[0]
     if task:
         db.execute("INSERT INTO dm_jobs VALUES(?,?)", (job["id"], task))
+    if read:
+        section, locale, selector = read
+        matches = projects._matches(choices, selector) if selector else []
+        english = locale == "en"
+        if not task:
+            title = ("My projects" if english else "我的项目") if section == "directory" else (
+                "Project query" if english else "项目查询")
+            if len(matches) == 1:
+                title += "｜" + detail_text(matches[0]["name"])[:40]
+            _new_task(db, job, owner, chat, title)
+        private_intent._remember_language(db, event, locale)
+        trace(db, None, "private_intent", "pass", "local_" + section, cost=0)
+        if section == "directory" or not choices:
+            return private_intent.send_directory(workflow, db, job, event, choices, english)
+        if selector and len(matches) != 1:
+            return reply("Please use the full project name. See /我的项目." if english else
+                         "有多个项目匹配，请用完整项目名查询。发送「/我的项目」查看列表。")
+        plan = {"section": section, "term": "", "locale": locale}
+        return reply(private_intent.read_project(db, event, matches[0] if matches else None, plan))
     if managed and not slash:
         return reply("管理操作需要以 / 开头。请在原消息前加上 / 再发送，例如「/我的项目」。尚未执行操作。")
     if slash and not managed and not (text in ("/help", "/会议") or text.startswith("/会议 ")
@@ -256,7 +277,7 @@ def guide(workflow, english=False):
     if english:
         lines = ["**Aparecium guide**", "**Start here**\nOpen task cards for next steps. "
                  "Use / for commands only.",
-                 "**Projects**\nCreate “/新建项目 Atlas” or list “/我的项目”. Reply with the project number or name.",
+                 "**Projects**\nCreate “/新建项目 Atlas” or ask “What projects do I have?”. Reply with the project number or name.",
                  "**Zoom**\nSend the link → pick a project → check the meeting and name. "
                  "Reply /confirm or /cancel in that thread within 2 min. Host admission and recording permission apply.\n"
                  "Name /改名 Luna · View /参会名 · Reset /恢复默认名\n"
@@ -271,7 +292,7 @@ def guide(workflow, english=False):
     else:
         lines = ["**Aparecium 使用指南**",
                  "**先从这里开始**\n主窗口发起任务 → 打开标题卡 → 在线程里继续。管理指令加 /，材料和问题直接发。\n"
-                 "发「/新建项目 Atlas」或「/我的项目」。用你的项目名替换 Atlas。",
+                 "发「/新建项目 Atlas」创建项目。问「我有哪些项目？」或发「/我的项目」查看列表。请替换示例名 Atlas。",
                  "01　**会议代听**\n发 Zoom 链接 → 选项目 → 核对会议和参会名。\n"
                  "2 分钟内在任务线程发「/确认代听」或「/取消」。主持人放行并允许录制后开始代听。\n"
                  "- 改名「/改名 小鹿」 · 查看「/参会名」 · 重置「/恢复默认名」\n"

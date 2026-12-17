@@ -377,10 +377,7 @@ class ThreadSync:
         ).fetchone()[0]
         if previous is not None and version <= previous:
             return False
-        name = sender.get("name")
-        speaker = ("我" if self.dynamic else "RJ") if sender.get("employee_code") == self.owner else (
-            _text(name.strip()) if isinstance(name, str) and name.strip() and len(name) <= 80 else "发言者待核对"
-        )
+        speaker = _speaker(sender, self.owner)
         if isinstance(reply_share_id, str) and RESOURCE_ID.fullmatch(reply_share_id):
             link_id = reply_share_id
         else:
@@ -448,6 +445,20 @@ def _mentioned(message):
         isinstance(person, dict) and str(person.get("username", "")).casefold() == "aparecium"
         and not person.get("employee_code") for person in tagged
     ))
+
+
+def _speaker(sender, owner):
+    # Only sender metadata can identify the author. Mentions identify recipients.
+    for field in ("username", "name"):
+        value = sender.get(field)
+        if isinstance(value, str) and re.fullmatch(r"[\w .()（）'·|-]{1,80}", value) and value.strip() not in ("", "我", "发言者待核对"):
+            return value.strip()
+    email = sender.get("email")
+    if isinstance(email, str) and len(email) <= 254:
+        match = re.fullmatch(r"([a-zA-Z0-9][a-zA-Z0-9._+-]{0,63})@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", email)
+        if match:
+            return match[1].lower()
+    return "我" if sender.get("employee_code") == owner else "发言者待核对"
 
 
 def _message_body(message):
