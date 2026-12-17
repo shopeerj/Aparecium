@@ -64,6 +64,8 @@ class ProjectResearch:
                 segment = segments[item["segment_id"]]
                 second = segment["start_ms"] // 1000
                 stamp = f"{second // 60:02}:{second % 60:02}"
+                if item.get("pending"):
+                    stamp += " · 待确认"
                 if notes["quality"] == "needs_review":
                     stamp += " · 待复核纪要"
                 if notes.get("limited_recording"):

@@ -110,7 +110,7 @@ def _value_key(raw):
     return re.sub(r"(?<=日)(?:\(周[一二三四五六日天]\)|周[一二三四五六日天])", "", value)
 
 
-def _validate(result, evidence, quality):
+def _validate(result, evidence, quality, *, thread_digest=False):
     if not isinstance(result, list) or len(result) > 100:
         raise ValueError("invalid project statements")
     checked = []
@@ -118,7 +118,8 @@ def _validate(result, evidence, quality):
         kind, topic, text = raw["kind"], raw["topic"], raw["text"]
         ref, quote = raw["source"], raw["quote"]
         owner, due, status, value = (raw.get(field) for field in ("owner", "due", "status", "value"))
-        if kind not in KINDS or not all(isinstance(v, str) and v.strip() for v in (topic, text, quote)):
+        allowed = (*KINDS, "info", "context") if thread_digest and evidence.get(ref, {}).get("kind") == "thread" else KINDS
+        if kind not in allowed or not all(isinstance(v, str) and v.strip() for v in (topic, text, quote)):
             raise ValueError("invalid project statement")
         if len(topic) > 80 or len(text) > 400 or ref not in evidence:
             raise ValueError("invalid project evidence")
@@ -157,7 +158,9 @@ def _validate(result, evidence, quality):
                 kind, text = "proposal", quote
             elif not _FILE_DECISION.search(quote) or _UNCERTAIN.search(origin["text"]):
                 kind, text = "position", quote
-        if quality != "reviewed" and kind in ("decision", "position", "task", "task_update"):
+        if (quality != "reviewed" or origin.get("pending")) and kind in (
+            "decision", "position", "task", "task_update"
+        ):
             kind = "proposal"
         checked.append({"kind": kind, "topic": topic.strip(), "text": text.strip(), "source": ref, "quote": quote,
                         "owner": owner, "due": due, "status": status, "value": value})
@@ -194,6 +197,10 @@ class ProjectTracker:
         transcript = self.store.load(note["transcript"])
         started = _timestamp(transcript.get("recording_started_at"))
         evidence = {}
+        pending = {ref["segment_id"] for item in note["items"] if item.get("pending")
+                   for ref in [item, *item.get("support", [])]}
+        pending.update(issue["segment_id"] for issue in note.get("review_findings", [])
+                       if issue["kind"] == "uncertain")
         for index, segment in enumerate(transcript["segments"], 1):
             seconds = segment["start_ms"] // 1000
             at = (started + timedelta(milliseconds=segment["start_ms"])).isoformat() if started else meeting["ended_at"]
@@ -201,6 +208,9 @@ class ProjectTracker:
                                     "speaker": segment["speaker"], "at": at, "offset": segment["start_ms"],
                                     "end_time_only": not started and bool(at),
                                     "anchor": f"录制 {seconds // 60:02}:{seconds % 60:02}", "text": segment["text"]}
+            if pending and segment["id"] in pending:
+                evidence[str(index)]["pending"] = True
+                evidence[str(index)]["title"] += " · 待确认"
         quality = "partial" if note.get("limited_recording") else note["quality"]
         if quality != "reviewed":
             for entry in evidence.values():

@@ -6,11 +6,11 @@ from zoneinfo import ZoneInfo
 
 from ...storage import trace
 from ..meeting_notes import detail_text
-from .tracker import _available_sources, _format_time, _order, _progress, _tasks, _validate
+from .tracker import _available_sources, _conflict, _decisions, _order, _timestamp, _validate
 
 
 _ASSIGNMENT = re.compile(
-    r"负责|认领|我来|由我|行动项|待办|(?:请|需要|务必|前).{0,15}"
+    r"(?i:\b(?:i will|i'll|assigned to|owner is)\b)|负责|认领|我来|由我|行动项|待办|(?:请|需要|务必|前).{0,15}"
     r"(?:完成|提交|核对|修复|安排|验证|更新|协调|对齐|补齐|提供|评估)"
 )
 _TASK_STATUS = {
@@ -83,9 +83,10 @@ def summarize(model, saved, request_id):
     evidence = {str(i): entry for i, (_, _, entry) in enumerate(rows, 1)}
     model_input = {ref: {field: entry[field] for field in ("kind", "title", "at", "speaker", "text")}
                    for ref, entry in evidence.items()}
-    parsed = _validate(model.interpret_project(model_input, [], attempt=["thread-minutes", request_id]), evidence, "reviewed")
+    raw = model.interpret_project(model_input, [], attempt=["thread-minutes", request_id])
+    parsed = _validate(raw, evidence, "reviewed", thread_digest=True)
     records = []
-    for item in parsed:
+    for raw_item, item in zip(raw, parsed):
         if item["kind"] in ("task", "task_update"):
             status = _TASK_STATUS.get(item["status"])
             anchored_status = status is not None and status.search(item["quote"])
@@ -94,35 +95,106 @@ def summarize(model, saved, request_id):
             if not anchored_status:
                 item["status"] = None
         key, version, origin = rows[int(item["source"]) - 1]
-        records.append({**item, "text": item["topic"], "origin": origin, "source_key": key, "version": version})
+        # Keep the summary separate from its verbatim evidence. Never show a downgraded
+        # assertion as a fact, even when the model labels it a decision.
+        if raw_item["kind"] != item["kind"] or raw_item.get("status") == "已完成" and not item["status"]:
+            item["text"] = item["topic"] + "仍需确认"
+        records.append({**item, "origin": origin, "source_key": key, "version": version})
     records.sort(key=_order)
-    coverage = (
-        f"**背景**\n已同步的 {len(rows)} 条文字消息 · "
-        f"{_format_time(rows[0][2]['at'])} 至 {_format_time(rows[-1][2]['at'])}（北京时间）"
-    )
-    if len(rows) < total:
-        coverage += f"\n本次使用最近 {len(rows)} 条，当前共有 {total} 条可用消息。"
-    if not records:
-        return [f"**{detail_text(name)}｜线程纪要**\n\n{coverage}\n\n这段讨论暂无可核对的结论、分歧或行动项。"]
-    # Keep message-level citations legible in chat while leaving the full source available.
-    for record in records:
-        for field in ("text", "quote"):
-            if len(record[field]) > 180:
-                record[field] = record[field][:180] + "…"
-    body = "\n\n".join(["**结论与分歧**", *_progress(records), "**行动项**", _tasks(records)])
-    return _private_pages(name, coverage, body)
+    return [_digest(name, rows, total, records, state)]
 
 
-def _private_pages(name, coverage, text):
-    title = f"**{detail_text(name)}｜线程纪要**"
-    pages, page = [], [title, "", coverage, ""]
-    for line in text.splitlines():
-        if len("\n".join(page)) + len(line) > 2800:
-            pages.append("\n".join(page).rstrip())
-            page = [title, ""]
-        page.append(line)
-    pages.append("\n".join(page).rstrip())
-    return pages
+def _local(entry):
+    return _timestamp(entry["at"]).astimezone(ZoneInfo("Asia/Shanghai"))
+
+
+def _digest(name, rows, total, records, state):
+    first, last = _local(rows[0][2]), _local(rows[-1][2])
+    same_day = first.date() == last.date()
+    start = first.strftime("%m/%d %H:%M" if first.year == last.year else "%Y/%m/%d %H:%M")
+    end = last.strftime("%H:%M" if same_day else "%m/%d %H:%M")
+    span = start if start.endswith(end) and same_day else f"{start}–{end}"
+    scope = f"最近 {len(rows)}/{total} 条" if len(rows) < total else f"{total} 条消息"
+    if state == "paused":
+        scope += " · 同步已暂停"
+    lines = [f"**{detail_text(name)}｜线程纪要**", f"{span}（北京时间） · {scope}"]
+    groups = {"背景": [], "已确认": [], "待确认": [], "下一步": [], "风险": [], "讨论建议": [], "资料与说明": []}
+    used, seen = [], set()
+
+    def add(section, item, prefix=""):
+        def clean_text(value):
+            return re.sub(r"https?://\S+|@\S+", "", value, flags=re.I).strip()
+        clean = clean_text(item["text"])
+        text = detail_text(clean).strip()
+        if not text or (section, prefix, text) in seen:
+            return
+        seen.add((section, prefix, text))
+        if section == "下一步":
+            fields = [detail_text(clean_text(item[k])) for k in ("owner", "due", "status")
+                      if item[k] and clean_text(item[k]) and item[k] not in text]
+            if fields:
+                text += "（" + " · ".join(fields) + "）"
+        origin = item["origin"]
+        when = _local(origin).strftime("%H:%M" if same_day else "%m/%d %H:%M")
+        groups[section].append(f"- {prefix}{text}　· {when}")
+        used.append(origin)
+
+    for topic, (decision, positions) in _decisions(records).items():
+        if decision and not _conflict(positions):
+            add("已确认", decision)
+        for item in positions:
+            if item is decision and not _conflict(positions):
+                continue
+            prefix = detail_text(topic) + " · " if _conflict(positions) else ""
+            if item is decision:
+                prefix += "此前已确认 · "
+            add("待确认", item, prefix)
+    actions = {}
+    for item in records:
+        kind = item["kind"]
+        if kind in ("task", "task_update"):
+            previous = actions.get(item["topic"])
+            if previous and kind == "task_update":
+                for field in ("owner", "due"):
+                    item[field] = item[field] or previous[field]
+            actions[item["topic"]] = item
+        elif kind in ("risk", "proposal", "info", "context"):
+            add({"context": "背景", "risk": "风险", "proposal": "讨论建议", "info": "资料与说明"}[kind], item)
+    for item in actions.values():
+        add("已确认" if item["status"] == "已完成" else "下一步", item)
+
+    # Never split a disputed topic across a cutoff. Keep the source accessible.
+    budget, omitted = 1150, False
+    for heading, bullets in groups.items():
+        if not bullets:
+            continue
+        if heading == "待确认" and (sum(map(len, bullets)) > budget or max(map(len, bullets)) > 450):
+            lines.append("**待确认**\n多条口径尚未统一，请打开原线程核对。")
+            omitted = True
+            continue
+        shown = []
+        for bullet in bullets:
+            if len(bullet) > budget or len(bullet) > 450:
+                omitted = True
+                continue
+            shown.append(bullet)
+            budget -= len(bullet)
+        if shown:
+            lines.append(f"**{heading}**\n" + "\n".join(shown))
+    if omitted:
+        lines.append("部分内容未展开，请查原文。")
+    if not used:
+        lines.append("暂未找到有原文支持的讨论要点。")
+    sources = [entry for entry in used if re.fullmatch(
+        r"https://link\.seatalk\.io/message/open\?message(?:_|%5F)id=[\w%=-]+", entry.get("url") or "", re.ASCII
+    )]
+    root = next((entry["url"] for entry in sources if entry.get("thread_root_link")), None)
+    if root:
+        lines.append("打开原线程　" + root)
+    elif sources and len({entry["url"] for entry in sources}) == 1:
+        lines.append("原消息　" + sources[0]["url"])
+    lines.append("查原话请发「" + detail_text(name) + "：查看原文 关键词」。")
+    return "\n\n".join(lines)
 
 
 def record(db, tracker, used_model, outcome, reason):

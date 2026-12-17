@@ -35,6 +35,30 @@ class MinutesModel:
 
 
 class ThreadMinutesTests(unittest.TestCase):
+    def test_discussion_is_distilled_without_repeating_quotes_or_links(self):
+        from unittest.mock import Mock
+        from mtgbuddy.skills.project_progress.thread_minutes import summarize
+        from mtgbuddy.skills.project_progress.tracker import _validate
+        quote = "@Example You can ask for a demo later."
+        entry = dict(kind="thread", title="素材", at="2026-01-01T00:01:00Z", speaker="我", text=quote,
+                     url=ROOT_LINK, thread_root_link=True, offset=0)
+        saved = ("key", "Atlas", [("a", 1, entry), ("b", 1, entry)], 3, 1, "paused")
+        item = dict(source="1", kind="info", text="可以预约演示。", quote=quote, topic="演示")
+        model = Mock()
+        model.interpret_project.return_value = [item, dict(item, source="2")]
+        text, = summarize(model, saved, "fixture")
+        self.assertIn("同步已暂停", text)
+        self.assertIn("最近 2/3", text)
+        self.assertEqual(text.count("可以预约演示"), 1)
+        self.assertEqual(text.count(ROOT_LINK), 1)
+        self.assertNotRegex(text, "Example|待办|下一步|发言者待核对")
+        with self.assertRaises(ValueError):
+            _validate([item], {"1": entry}, "reviewed")
+        for bad in (dict(item, source="3"), dict(item, quote="别的线程")):
+            model.interpret_project.return_value = [bad]
+            with self.assertRaises(ValueError):
+                summarize(model, saved, "fixture")
+
     def test_minutes_use_only_selected_thread_and_show_disagreement_and_task_evidence(self):
         with tempfile.TemporaryDirectory() as path:
             run = ThreadReplay(Path(path))
@@ -53,18 +77,22 @@ class ThreadMinutesTests(unittest.TestCase):
                 self.assertFalse(model.calls)
                 summary = run.chat(port, "Atlas：线程纪要")
                 self.assertIn("Atlas｜线程纪要", summary)
-                self.assertIn("**背景**\n已同步的 4 条文字消息", summary)
+                self.assertIn("4 条消息", summary)
+                self.assertNotIn("发言者待核对", summary)
+                self.assertIn("查看原文 关键词", summary)
                 self.assertNotIn("会议背景", summary)
-                self.assertIn("灰度排期待确认", summary)
+                self.assertIn("**待确认**", summary)
+                self.assertIn("灰度排期", summary)
                 self.assertIn("产品侧口径是周五灰度。", summary)
                 self.assertIn("发布侧口径是周二灰度。", summary)
-                self.assertIn("小林 · 截止时间待确认 · 进行中", summary)
-                self.assertIn("原消息", summary)
+                self.assertIn("小林负责支付验收，进行中。", summary)
+                self.assertNotIn("截止时间待确认", summary)
+                self.assertEqual(summary.count("周五灰度"), 1)
                 self.assertNotIn("同步测试", summary)
                 self.assertEqual(len(model.calls), 1)
                 self.assertTrue(all("url" not in entry for entry in model.calls[0].values()))
                 self.assertNotIn("范围外项", summary)
-                self.assertNotIn("灰度排期待确认", run.chat(port, "Atlas：最新进展？"))
+                self.assertNotIn("灰度排期", run.chat(port, "Atlas：最新进展？"))
                 self.assertIn("已解除", run.chat(port, "解绑线程"))
                 self.assertIn("还没有已绑定", run.chat(port, "Atlas：线程纪要"))
                 self.assertEqual(len(model.calls), 1)
