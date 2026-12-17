@@ -21,7 +21,7 @@ EMPTY_TRANSCRIPT = "transcript_empty"
 RECORDING_FAILURES = {
     AUTO_RECORDING_CHECK_FAILED, "permission_denied", "recording_approval_unverified", "recording_request_rejected",
     "recording_start_rejected", "recording_not_started", "recording_not_started_timeout",
-    "trial_time_limit", "waiting_room_timeout",
+    "trial_time_limit", "waiting_room_timeout", "left_before_recording",
 }
 
 

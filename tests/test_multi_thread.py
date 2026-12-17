@@ -72,6 +72,26 @@ class MultiThreadTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.runbot = Replay(Path(tmp.name))
 
+    def test_shared_meeting_pdf_and_thread_guides_remain_cards(self):
+        from mtgbuddy.private_intent import english_guide
+        from mtgbuddy.recall import RecallClient
+        from mtgbuddy.team_credit import TeamCredit
+
+        run = self.runbot
+        state = run.root / "project"
+        pilot = TeamPilot(run.inbox, state, run.config, "unused", model=Model(), client=run.client,
+                          private_intent=True, pdf_uploads=(), thread_link=ROOT_LINK,
+                          thread_route=LEGACY, multi_thread=True, recall=RecallClient("fixture", self.fail),
+                          team_credit=TeamCredit(state, initial_cents=100))
+        workflow = pilot.primary.workflow
+        for guide, title, expected in ((workflow.guide, "Aparecium 使用指南", "片段纪要"),
+                                       (english_guide(workflow), "Aparecium guide", "partial notes")):
+            self.assertIn("停止代听", guide)
+            self.assertIn(expected, guide)
+            self.assertIn("线程纪要 2", guide)
+            run.client.reply(OWNER, guide, card_title=title)
+            self.assertEqual(run.formats[-1], "interactive_message")
+
     def test_both_dm_forms_and_scoped_controls(self):
         run = self.runbot
         with run.team() as port:
