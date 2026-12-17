@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ...storage import encode, trace
-from ..meeting_notes import detail_text, redact
+from ..meeting_notes import _source_span, detail_text, redact
 from . import _HISTORY_QUERY, _OTHER_LINK, _ZOOM_LINK, workspace_counts
 
 
@@ -120,9 +120,14 @@ def _validate(result, evidence, quality):
         owner, due, status, value = (raw.get(field) for field in ("owner", "due", "status", "value"))
         if kind not in KINDS or not all(isinstance(v, str) and v.strip() for v in (topic, text, quote)):
             raise ValueError("invalid project statement")
-        if len(topic) > 80 or len(text) > 400 or ref not in evidence or quote not in evidence[ref]["text"]:
+        if len(topic) > 80 or len(text) > 400 or ref not in evidence:
             raise ValueError("invalid project evidence")
         origin = evidence[ref]
+        if quote not in origin["text"]:
+            span = _source_span(quote, origin["text"]) if origin["kind"] == "meeting" else None
+            if not span:
+                raise ValueError("invalid project evidence")
+            quote = span
         speaker_name = origin["speaker"].split(" · ", 1)[0]
         if origin["kind"] == "meeting" and owner == speaker_name and re.fullmatch(r"发言人\s*\d+|发言者待核对", speaker_name):
             owner = None
@@ -364,8 +369,8 @@ class ProjectTracker:
             if group:
                 prefixes += (f"seatalk-group:{group['binding_key']}:",)
             entries = _material_quotes(db, project_id, history=history, workspace=workspace, chat_prefixes=prefixes)
-            matches = entries if history else [*(item for item in records if item["origin"]["kind"] in ("meeting", "note")),
-                                               *entries]
+            matches = entries if history else _quote_sources(
+                db, project_id, records, entries, plan["term"] if plan else _quote_term(question))
             label = "历史原文" if history else "原文"
             if en:
                 label = "Earlier sources" if history else "Source quotes"
@@ -568,6 +573,7 @@ def _decision_lines(decisions, *, en=False):
 def _progress(records, *, en=False):
     decisions = _decisions(records)
     lines = _decision_lines(decisions, en=en)
+    extras = []
     for record in records:
         if record["kind"] == "proposal":
             decision, _ = decisions.get(record["topic"], (None, []))
@@ -580,6 +586,26 @@ def _progress(records, *, en=False):
             if en:
                 heading = "Risk" if record["kind"] == "risk" else "Proposal"
             lines.append(f"**{heading}**　{detail_text(_display(record))}\n{_citation(record)}")
+            extras.append((record, lines[-1]))
+    if len("\n\n".join(lines)) > 1100:
+        # Rank whole topics so a disputed decision is never split between views.
+        groups = []
+        for topic, (decision, positions) in decisions.items():
+            if not positions and not decision:
+                continue
+            at = max(_order(r) for r in (positions or [decision]))
+            block = "\n".join(_decision_lines({topic: (decision, positions)}, en=en))
+            groups.append((3 if _conflict(positions) else 2, at, block))
+        groups.extend((1, _order(record), block) for record, block in extras)
+        visible = []
+        for _, _, block in sorted(groups, reverse=True):
+            if visible and (len(visible) >= 5 or sum(map(len, visible)) + len(block) > 1050):
+                break
+            visible.append(block)
+        if omitted := len(groups) - len(visible):
+            visible.append(f"{omitted} more topics. Search the source with a keyword." if en else
+                           f"另有 {omitted} 条未展开。发「项目名：查看原文 关键词」查细节。")
+        return visible
     return lines or ["No confirmed project decisions yet." if en else "目前没有已确认的项目决定。"]
 
 
@@ -633,8 +659,32 @@ def _tasks(records, *, en=False):
     return "\n".join(lines) or ("No open tasks found in the available records." if en else "已归档材料中暂无未完成的待办。")
 
 
+def _quote_sources(db, project_id, records, entries, term):
+    """Indexed citations first. A keyword can also find non-summary speech."""
+    seen = set()
+    for item in records:
+        if item["origin"]["kind"] in ("meeting", "note"):
+            if term and term in item["quote"]:
+                seen.add((item["source_key"], item["source"]))
+            yield item
+    yield from entries
+    if not term:
+        return
+    for row in _available_sources(db, project_id):
+        if not row["source_key"].startswith("meeting:"):
+            continue
+        for ref, origin in json.loads(row["evidence"]).items():
+            if (origin["kind"] == "meeting" and term in origin["text"]
+                    and (row["source_key"], ref) not in seen):
+                yield {"origin": origin, "quote": origin["text"], "topic": "", "text": ""}
+
+
+def _quote_term(question):
+    return re.sub(r"查看历史原文|查看原文|查原文|看看|原话是什么|的原话|原话|[，。？?!：:]", "", question).strip()
+
+
 def _quote_answer(records, question, *, term=None, en=False, cited_threads=None):
-    query = re.sub(r"查看历史原文|查看原文|查原文|看看|原话是什么|的原话|原话|[，。？?!：:]", "", question).strip()
+    query = _quote_term(question)
     if term is not None:
         query = term
     lines = []
