@@ -2,35 +2,30 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .review import LABELS as REVIEW_LABELS
+
 
 def guide_section(*, projects, resident, shared=False):
-    invite = ("发「项目名：Zoom 参会链接」，或直接发链接后选项目。"
-              if projects else "发已获准的 Zoom 参会链接。")
+    invite = "发已获准的 Zoom 参会链接" + ("，再选项目。" if projects else "。")
     if shared:
-        invite = ("发 Zoom 链接或「会议号：数字」再选项目，也可发「项目名：Zoom 链接」。支持个人会议室。"
-                  "有密码请发完整邀请。使用团队共享额度。")
+        invite = "发 Zoom 链接或「会议号：数字」→ 选项目。支持个人会议室，带密码请发完整链接。"
     elif resident:
-        invite = "每场需先登记代听授权。支持个人会议室链接，有密码请发完整邀请。" + invite
-    if projects:
-        invite += "仅保存用「备注：链接」。"
-    waiting = ("- **等候室**　进入时提醒，等满 3 分钟再提醒。最多等 10 分钟，等待计入用量。\n"
-               "- **超时重试**　超时后 10 分钟内发「重试入会」，沿用原会议和项目。\n"
-               if shared else "")
-    archive = "并归入所选项目" if projects else ""
-    stop = ("发「停止代听」提前退出，有可用转录时自动发送片段纪要。"
-            if resident or shared else "发「停止代听」让我退出。")
-    return (
-        "会议代听与纪要",
-        f"- **发起代听**　{invite}\n"
-        f"{waiting}"
-        f"- **会中**　主持人放行并允许录制后静音代听。「会议状态」查进度。{stop}\n"
-        f"- **会后**　自动整理纪要，发回私聊{archive}。\n"
-        "- **回看**　「查看纪要」或「/会议 纪要 第2页」。"
-        "待复核或失败发「重试纪要」。",
-    )
+        invite = "每场需先登记代听授权，再发 Zoom 链接。支持个人会议室链接。"
+    lines = [
+        invite,
+        "主持人放行并允许录制后代听，会后自动整理纪要，私聊回传" + ("并归档。" if projects else "。"),
+        "- 查进度「会议状态」 · 退出「停止代听」" + ("，有转录时发片段纪要。" if resident or shared else ""),
+        "- 看结果「查看纪要」 · 翻页「/会议 纪要 第2页」",
+        "- 「待确认」看对应条目。「待复核」可发「重试纪要」。",
+    ]
+    if shared:
+        lines += ["等候消耗团队共享额度。进入时和第 3 分钟提醒，最多等 10 分钟。"
+                  "超时后 10 分钟内可发「重试入会」。"]
+    return "会议代听与纪要", "\n".join(lines)
 
 
 TITLES = {
+    "context": "背景",
     "background": "会议背景",
     "decision": "关键结论",
     "proposal": "备选方案",
@@ -47,7 +42,7 @@ LABELS = {
 ACTION_STATES = ("已认领", "待执行", "已指派待确认", "会上计划", "有条件执行", "已完成", "待确认")
 PROPOSAL_STATES = ("备选方案", "建议", "预期目标", "有条件计划", "已采纳", "已取消")
 _DISPLAY_SECTIONS = (
-    ("会议背景", {"background"}), ("关键结论", {"decision", "proposal"}),
+    ("会议背景", {"context", "background"}), ("关键结论", {"decision", "proposal"}),
     ("待确认问题", {"question"}), ("行动项", {"action"}),
 )
 _INTERNAL_REFERENCE = re.compile(
@@ -267,9 +262,23 @@ def normalize_draft(draft):
 
 def brief_issues(draft):
     items = draft["items"]
+    if sum(i.get("kind") == "context" for i in items) > 1:
+        return ["将讨论背景合并为一句。"]
     if len(items) > 6 or sum(len(i["text"]) for i in items) > 320:
         return ["合并同类信息，压缩为至多六条、正文合计不超过二百四十字。"]
     return []
+
+
+def _section(item):
+    return "question" if item.get("pending") and item["kind"] == "decision" else item["kind"]
+
+
+def _mark(item, text):
+    fields = item.get("pending", ())
+    if not fields:
+        return text
+    labels = "、".join(REVIEW_LABELS[k] for k in fields if k != "content") or "待确认"
+    return f"【{labels}】{text}"
 
 
 def _brief(note, title, ended_at):
@@ -289,13 +298,13 @@ def _brief(note, title, ended_at):
         header.append("**待复核**　请结合原话核对，或发送「重试纪要」。")
     if archive and not archive["indexed"]:
         header.append("原文已保存，项目进展暂未更新。")
-    sections = [("关键结论", ("decision",)), ("待确认", ("question",)),
-                ("下一步", ("action",)), ("讨论方案", ("proposal",)), ("背景", ("background",))]
+    sections = [("背景", ("context",)), ("关键结论", ("decision",)), ("待确认", ("question",)),
+                ("下一步", ("action",)), ("讨论方案", ("proposal",)), ("现状与限制", ("background",))]
     blocks = []
     for heading, kinds in sections:
         lines = []
         for item in note["items"]:
-            if item["kind"] not in kinds:
+            if _section(item) not in kinds:
                 continue
             text = detail_text(item["text"])
             if item["kind"] == "action":
@@ -314,6 +323,7 @@ def _brief(note, title, ended_at):
                 text = f"{item['status']} · {text}"
             elif item["kind"] == "question" and item.get("owner"):
                 text += "（" + detail_text(item["owner"]) + " 跟进）"
+            text = _mark(item, text)
             if text and text not in lines:
                 lines.append(text)
         if heading == "待确认" and archive and archive["conflict"]:
@@ -362,7 +372,7 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
     for index, (heading, kinds) in enumerate(_DISPLAY_SECTIONS, 1):
         group = []
         for item in note["items"]:
-            if item["kind"] not in kinds:
+            if _section(item) not in kinds:
                 continue
             item_text = detail_text(item["text"])
             if item["kind"] == "proposal":
@@ -381,6 +391,7 @@ def pages(note: dict, target_chars: int = 1400, *, segments=(), ended_at=None) -
                 details = [f"{label} {value}" for label, value in (("跟进人", owner), ("相关方", related)) if value]
                 if details:
                     item_text += "\n   " + " ｜ ".join(details)
+            item_text = _mark(item, item_text)
             if item_text not in group:
                 group.append(item_text)
         if heading == "待确认问题" and archive and archive["conflict"]:

@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from mtgbuddy.skills.meeting_notes.review import assess
 from mtgbuddy.skills.meeting_notes import pages, brief_issues, prepare_draft
 from mtgbuddy.skills.project_progress.tracker import ProjectTracker, _progress, _validate
 from mtgbuddy.storage import Store, encode
@@ -12,6 +13,56 @@ class MeetingBriefTests(unittest.TestCase):
     def statement(quote, ref="1"):
         return {"source": ref, "quote": quote, "kind": "decision", "topic": "验收",
                 "value": "周五", "text": "周五启动验收"}
+
+    def test_review_is_item_scoped_and_evidence_errors_win(self):
+        from mtgbuddy.codex_notes import ISSUE_SCHEMA
+        finding = dict(kind="detail", segment_id="T0001", quote="周五", item=1, field="due", reason="示例")
+        self.assertEqual(set(finding), set(ISSUE_SCHEMA["properties"]))
+        draft = {"items": [dict(text="周五启动", kind="decision"), dict(text="已确认验收", kind="decision")]}
+        segments = [dict(id="T0001", text="周五启动")]
+        result = assess([finding], segments, draft)
+        self.assertFalse(result.pending or result.blocking)
+        yellow = dict(finding, kind="uncertain")
+        result = assess([yellow, yellow, finding], segments, draft)
+        note = dict(draft, quality="reviewed", format="brief")
+        result.apply(note)
+        for size in (1400, 130):
+            body = "".join(pages(note, size))
+            self.assertEqual(body.count("时间待确认"), 1)
+            self.assertNotIn("待复核", body)
+            self.assertNotIn("示例", body)
+            self.assertLess(body.index("已确认验收"), body.index("周五启动"))
+        self.assertTrue(assess([finding], segments, draft, ["校验失败"]).blocking)
+        for change in (dict(item=False), dict(item=0), dict(item=3), dict(segment_id="T0002"),
+                       dict(quote="周四"), dict(kind="pass"), dict(reason=""), dict(override=True)):
+            self.assertTrue(assess([dict(yellow, **change)], segments, draft).blocking)
+        for bad in (None, {}, [None], ["旧版意见"], [finding] * 65):
+            self.assertTrue(assess(bad, segments, draft).blocking)
+        result = assess([yellow, dict(finding, kind="incorrect")], segments, draft)
+        note = dict(draft)
+        result.apply(note)
+        self.assertEqual(note["items"], draft["items"][1:])
+        self.assertNotIn("pending", draft["items"][0])
+
+    def test_pending_evidence_cannot_promote_decisions_or_tasks(self):
+        source = dict(kind="meeting", speaker="小林", text="周五验收")
+        evidence = {"1": dict(source, pending=True), "2": source}
+        values = [self.statement("周五验收", str(i)) for i in (1, 2)]
+        values.append(dict(values[0], kind="task", status="已完成"))
+        self.assertEqual([x["kind"] for x in _validate(values, evidence, "reviewed")],
+                         ["proposal", "decision", "proposal"])
+
+    def test_context_precedes_decisions_and_steps_in_both_layouts(self):
+        note = dict(format="brief", title="试用安排", quality="reviewed", items=[
+            dict(kind="action", text="发布使用指南"),
+            dict(kind="context", text="新用户试用导出工具，需厘清登录与下载权限。"),
+            dict(kind="decision", text="登录需账号，下载需单独授权。")])
+        for size in (1400, 180):
+            text = "".join(pages(note, size))
+            self.assertLess(text.index("新用户"), text.index("登录需账号"))
+            self.assertLess(text.index("登录需账号"), text.index("发布使用指南"))
+            self.assertEqual(text.count("新用户"), 1)
+        self.assertTrue(brief_issues({"items": note["items"] * 2}))
 
     def test_only_unique_contiguous_han_spacing_in_meetings(self):
         raw = self.statement("周五验收")

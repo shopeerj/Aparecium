@@ -17,27 +17,26 @@ from .materials import MaterialError, material_link
 _INTAKE_HINT = "要连续录入，可以说「接下来发的都归 项目名」。"
 QUERY_GUIDE = (
     "查进展、待办和原话",
-    "- **进展和待办**　发「项目名：最新进展？」或「项目名：有哪些待办？」。\n"
-    "- **查原文**　发「项目名：查看原文 关键词」，可核对出处。",
+    "- 进展「Atlas：最新进展？」\n"
+    "- 待办「Atlas：有哪些待办？」\n"
+    "- **查原文**　「Atlas：查看原文 关键词」",
 )
 
 
 def intake_guide(*, pdf, workspace, samples):
     steps = [
-        "- **建项目**　发「新建项目 项目名」。",
-        "- **加材料**　发「项目名：备注」，或直接发材料再选项目（编号、全名或唯一关键词）。",
+        "「Atlas：备注内容」，或发材料后按编号、全名、唯一关键词选项目。",
     ]
     if pdf:
-        steps.append("- **上传 PDF**　选文件再选项目。同项目同名文件可更新。")
+        steps.append("- 上传 PDF　文件按钮 → 选 PDF → 选项目。同名重传更新。")
     if workspace:
-        steps.append("- **导入链接**　发「项目名：链接」，可读取获准的 Google Docs、指定 Sheets 页签或 Drive 文字 PDF。"
-                     "再发同一链接可刷新。")
+        steps.append("- 「Atlas：链接」导入获准的 Docs、Sheets 页签或 Drive 文字 PDF。重发刷新。")
     if pdf or workspace:
-        steps.append("- **查旧版**　发「项目名：查看历史原文 关键词」。")
+        steps.append("- 查旧版「Atlas：查看历史原文 关键词」")
     if samples:
-        steps.append("- **导入样例纪要**　发「样例会议一」或「样例会议二」，再选项目。")
-    steps.append("- **跳过消息**　选项目时发「取消这条」。")
-    steps.append("- **连续录入**　发「接下来发的都归 项目名」，发「结束录入」退出。")
+        steps.append("- 导入样例纪要「样例会议一」或「样例会议二」，再选项目。")
+    steps += ["- 连续添加「接下来发的都归 Atlas」→「结束录入」",
+              "- 跳过待选消息「取消这条」"]
     return "项目与材料", "\n".join(steps)
 
 

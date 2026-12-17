@@ -307,6 +307,37 @@ class LiveTrialTests(unittest.TestCase):
     def recording_actions(self):
         return [path.rsplit("/", 2)[-2] for _, method, path in self.calls if method == "POST" and BOT_ID in path]
 
+    def test_local_review_warnings_do_not_trigger_retry(self):
+        issue = dict(item=1, field="scope", reason="内部意见", segment_id="T0001", quote="试点今天开始")
+        with patch.object(self.service.workflow.notes, "review", return_value=[
+            dict(issue, kind="detail"), dict(issue, kind="uncertain")
+        ]) as review:
+            self.send("once", START_COMMAND)
+            self.drain()
+        self.assertEqual(review.call_count, 1)
+        self.assertIn("范围待确认", self.messages[-1])
+        self.assertNotRegex(self.messages[-1], "待复核|关键结论|内部意见|T0001")
+
+    def test_blocking_review_revises_once_and_never_sends_disputed_fact(self):
+        issue = dict(kind="incorrect", item=1, field="scope", reason="范围有误",
+                     segment_id="T0001", quote="试点今天开始")
+        with patch.object(self.service.workflow.notes, "review", return_value=[issue]) as review:
+            self.send("once", START_COMMAND)
+            self.drain()
+        self.assertEqual(review.call_count, 2)
+        self.assertEqual(sum("待复核" in msg for msg in self.messages), 1)
+        self.assertNotIn("试点今天开始", self.messages[-1])
+        self.assertIn("重试纪要", self.messages[-1])
+
+    def test_correction_replaces_review_of_previous_draft(self):
+        issue = dict(kind="conflict", item=1, field="due", reason="日期冲突",
+                     segment_id="T0001", quote="试点今天开始")
+        with patch.object(self.service.workflow.notes, "review", side_effect=[[issue], []]):
+            self.send("once", START_COMMAND)
+            self.drain()
+        self.assertEqual(sum("｜会议纪要" in msg for msg in self.messages), 1)
+        self.assertNotIn("待复核", self.messages[-1])
+
     def test_live_adapters_return_grounded_notes_and_record_usage_after_host_ends(self):
         self.recording_limit = 180
         self.service = self.new_service()

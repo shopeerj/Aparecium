@@ -11,6 +11,7 @@ from .private_guidance import Advice, PrivateGuidance
 from .recall import RecallApproval, RoomUnavailable, is_personal_room, resolve_zoom_invitation, zoom_invitation
 from .skills import meeting_notes, project_progress
 from .skills.project_progress import thread_confirmation, thread_minutes
+from .skills.meeting_notes.review import assess
 from .skills.meeting_notes import FixtureNotes, detail_text, pages, prepare_draft, private_text, redact
 from .skills.project_progress import SelectedMeeting, route as route_project
 from .skills.project_progress.groups import GUIDE_SECTION as GROUP_GUIDE
@@ -100,7 +101,7 @@ class MeetingWorkflow:
         if self.thread_sync:
             title, body = self.thread_sync.guide
             if self.thread_sync.reader:
-                body += ("\n- **补同步**　仅限原获准线程，发「补同步线程 序号」。" if self.thread_sync.multi else
+                body += ("\n- **补同步**　「补同步线程 序号」" if self.thread_sync.multi else
                          "\n- **补同步**　发「补同步线程」可补读同步范围内可见的消息。")
             sections.append((title, body))
         if self.group_sync:
@@ -116,8 +117,15 @@ class MeetingWorkflow:
             thread="multi" if thread_sync and thread_sync.multi else bool(thread_sync),
             group=bool(group_sync), views=self.team_views,
         )
+        if self.team_views and sum(len(body) + len(title) + 12 for title, body in sections) > 900:
+            sections = [(title, "命令后加项目名\n" + " ".join(self.team_views))
+                        if title == "项目快捷查询" else
+                        (title, re.sub(r"(?m)^- ", "", body)) for title, body in sections]
         self.guide = "\n\n".join([
-            f"**{PRIVATE_GUIDE_TITLE}**", *(f"**{title}**\n{body}" for title, body in sections),
+            f"**{PRIVATE_GUIDE_TITLE}**",
+            *(["**第一次使用**\n发「新建项目 Atlas」或「我的项目」。请替换示例名 Atlas。"]
+              if projects else []),
+            *(f"{n:02}　**{title}**\n{body}" for n, (title, body) in enumerate(sections, 1)),
             "发送「/help」可以再次查看完整指南。",
         ])
 
@@ -878,7 +886,11 @@ class MeetingWorkflow:
         transcript = self._transcript(db, meeting)
         segments = self.store.load(transcript["artifact"])["segments"]
         try:
-            raw = self._notes_call(job, self.notes.generate, segments, json.loads(meeting["feedback"] or "[]"))
+            feedback = json.loads(meeting["feedback"] or "[]")
+            revision = {}
+            if feedback and isinstance(feedback[-1], dict) and "previous_draft" in feedback[-1]:
+                revision = feedback.pop()
+            raw = self._notes_call(job, self.notes.generate, segments, feedback, **revision)
             draft, changes, issues = prepare_draft(raw, segments)
             if getattr(self.notes, "brief", False):
                 issues.extend(meeting_notes.brief_issues(draft))
@@ -915,15 +927,18 @@ class MeetingWorkflow:
         candidate = self.store.load(meeting["candidate"])
         draft = {"title": candidate.get("title", ""), "items": candidate["items"]}
         try:
-            issues = [*candidate.get("evidence_issues", []), *self._notes_call(job, self.notes.review, segments, draft)]
+            result = self._notes_call(job, self.notes.review, segments, draft)
+            assessment = assess(result, segments, draft, candidate.get("evidence_issues", []))
+            issues = assessment.blocking
         except TimeoutError:
             self._model_blocked(db, job)
             return "blocked"
         trace(
             db, meeting["id"], "review", "warn" if issues else "pass",
-            "needs_correction" if issues else "review_passed", model=self.notes.model, cost=self.notes.cost,
+            "needs_correction" if issues else "item_pending" if assessment.pending else "review_passed",
+            model=self.notes.model, cost=self.notes.cost,
         )
-        self._revise_or_publish(db, meeting, transcript, draft, issues)
+        self._revise_or_publish(db, meeting, transcript, draft, issues, assessment)
 
     def _model_blocked(self, db, job):
         meeting_id = job["meeting_id"]
@@ -937,11 +952,13 @@ class MeetingWorkflow:
             payload["retry_offer"] = True
         enqueue(db, f"recording-block:{meeting_id}", "send", meeting_id, payload)
 
-    def _revise_or_publish(self, db, meeting, transcript, draft, issues):
+    def _revise_or_publish(self, db, meeting, transcript, draft, issues, assessment=None):
         meeting_id = meeting["id"]
         if issues and meeting["attempt"] == 1:
             # Keep the corrections requested on a manual retry through its review cycle.
             previous = json.loads(meeting["feedback"] or "[]")
+            if draft["items"] and getattr(self.notes, "brief", False):
+                issues = [*issues, {"previous_draft": draft}]
             db.execute(
                 "UPDATE meetings SET attempt=2, candidate=NULL, feedback=? WHERE id=?",
                 (encode([*previous, *issues]), meeting_id),
@@ -956,6 +973,8 @@ class MeetingWorkflow:
             }
             if meeting["end_reason"] == "user_left":
                 note["early_exit"] = True
+            if assessment:
+                assessment.apply(note)
             if getattr(self.notes, "brief", False):
                 note["format"] = "brief"
             if meeting["project_id"]:
